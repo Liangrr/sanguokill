@@ -1,0 +1,33 @@
+.classicSetup,.ruleSwitch,.bookTabs{display:flex;align-items:center}
+.classicSetup{justify-content:space-between;font-size:14px;margin-top:10px;color:var(--gold)}
+.classicSetup button{min-height:38px;padding:0 6px}
+.ruleSwitch,.bookTabs{gap:7px;flex-wrap:wrap}
+.ruleSwitch{margin:14px 0}
+.ruleSwitch button,.bookTabs button{border-radius:4px;border:1px solid #b49a6766;padding:6px 10px;font-size:14px;min-height:36px}
+.ruleSwitch button,.bookTabs button{flex:1}
+.bookTabs{margin:2px 0 15px}
+.handbook details{padding:10px 0;border-bottom:1px solid #d8b78935}
+.handbook summary{color:var(--gold);cursor:pointer}
+.handbook p{font-size:14px}
+.handbook h3{margin:15px 0 4px}
+.rosterBook,.cardBook{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.rosterBook>button,.cardBook>section{padding:13px;border-radius:6px;background-color:#06192388;border:1px solid #bb955442;font-size:13px;line-height:1.6;color:#bfcac6;text-align:left}
+.rosterBook>button{align-items:flex-start;justify-content:flex-start;gap:14px}
+.rosterBook>button.chosen{border-color:var(--gold);background-color:#b875291c}
+.rosterBook small{font-size:13px;display:block;margin-top:6px}
+.rosterBook b,.cardBook b{font:600 18px var(--serif);color:var(--white)}
+.rosterBook em{color:var(--gold)}
+.generalFace{display:block;position:relative;width:58px;aspect-ratio:1;flex-shrink:0;background-image:url(/roster.webp);background-size:500% 500%;border-radius:50%;border:2px solid #d9b479;box-shadow:0 2px 8px #0006}
+@media(max-width:800px){
+  .classicSetup{margin-top:3px;font-size:13px}
+}
+@media(max-width:600px){
+  .rosterBook,.cardBook{grid-template-columns:1fr}
+  .bookTabs button{font-size:13px;padding:4px}
+  .rosterBook .generalFace{width:46px}
+}
+.event{padding:9px 0;border-bottom:1px solid #cba46244;color:#cfdbd5}
+.event:first-of-type{color:var(--gold)}
+.event svg{vertical-align:middle;width:17px;margin-right:8px}
+.faces{grid-template-columns:repeat(5,minmax(0,1fr))}
+.faces .generalFace{width:min(100%,48px)}

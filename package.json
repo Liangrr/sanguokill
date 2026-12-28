@@ -1,0 +1,42 @@
+{
+  "name": "sanguokill",
+  "description": "自制三国题材 H5 卡牌游戏，支持 2～12 人、单人演练和局域网好友联机。",
+  "version": "0.9.2",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "vue-tsc --noEmit && vite build",
+    "start": "node server/main.ts",
+    "dev": "node server/main.ts --dev",
+    "test": "node --test test/*.test.ts test/*.test.mjs",
+    "lan": "node server/main.ts --lan",
+    "simulate": "node test/simulate.ts",
+    "test:art": "node test/browser-art.mjs",
+    "test:browser": "node test/browser-art.mjs && node test/browser-motion.mjs && node test/browser-tricks.mjs && node test/browser-table.mjs && node test/browser-classic.mjs && node test/browser-harvest.mjs && node test/browser-fx.mjs && node test/browser-upgrade.mjs && node test/browser-chat.mjs",
+    "backup": "node server/admin.ts backup",
+    "release": "npm run build && node tools/release.mjs",
+    "test:online": "node test/online.mjs"
+  },
+  "dependencies": {
+    "@fontsource/ma-shan-zheng": "^5.3.2",
+    "lucide-vue-next": "^0.562.0",
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.8.4",
+    "socket.io-client": "^4.8.4",
+    "sql.js": "^1.17.0",
+    "vue": "^3.5.48"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/qrcode": "^1.5.6",
+    "@types/sql.js": "^1.16.1",
+    "@vitejs/plugin-vue": "^6.1.2",
+    "playwright-core": "^1.65.2",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8",
+    "vue-tsc": "^3.4.4"
+  }
+}

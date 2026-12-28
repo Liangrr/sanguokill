@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>三国杀 · 运营管理</title>
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/warhelm-16.png" type="image/png" sizes="16x16">
+<link rel="icon" href="/warhelm-32.png" type="image/png" sizes="32x32">
+<link rel="icon" href="/warhelm.svg" type="image/svg+xml" sizes="any">
+<link rel="apple-touch-icon" href="/warhelm-180.png" sizes="180x180">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0d1920;color:#e9ebea;font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+main{width:min(1150px,93%);margin:30px auto 65px}header,.row,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1,h2{font-family:STSong,serif;letter-spacing:.06em}h1{font-size:26px;color:#f5d797}h2{font-size:19px}
+span,small,p{color:#a8bfca}#state{color:#88d5b2}small{font-size:13px}
+a{color:#eac885;text-decoration:none}button,input{padding:9px 15px;border:1px solid #51646a;background:#15262e;color:#e1ebe8;border-radius:5px;font:inherit}
+button{cursor:pointer}button:hover{border-color:#eac885}button:disabled{opacity:.4;cursor:default}input{width:min(210px,55vw)}
+#backup{color:#1c292c;background:#e5c186;border-color:#f9d997;font-weight:600}
+section,article{background:#14252d;border:1px solid #2a3d45;border-radius:9px;padding:19px 22px}
+section{margin:18px 0}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:13px;margin-top:18px}article b{display:block;color:#ffe4ae;font:34px/1.4 Georgia}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:left;margin-top:12px;font-variant-numeric:tabular-nums}
+td,th{padding:11px 10px;border-top:1px solid #304048}th{color:#a1b9c4;font-weight:500;font-size:13px}td:first-child,th:first-child{padding-left:0}
+.empty{text-align:center;color:#94adb9;padding:20px 0 8px}#note,#path{overflow-wrap:anywhere}#note{color:#f2cc83}#pager{margin-top:10px;justify-content:flex-end}
+.footer{font-size:13px;line-height:2}#net{margin-top:6px}#state.bad{color:#ffa88f}
+@media(max-width:720px){.stats{grid-template-columns:1fr 1fr}section,article{padding:14px}main{margin-top:16px}nav{gap:7px}input{width:55vw}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><h1>三国杀 · 运营管理</h1><p id="net">读取服务状态…</p></div>
+<nav><a href="/">返回游戏</a><button id="refresh">刷新</button><button id="backup">备份数据库</button></nav>
+</header>
+<p id="note" role="status"></p>
+<div class="stats">
+<article><span>累计玩家</span><b id="users">—</b></article>
+<article><span>在房真人</span><b id="online">—</b></article>
+<article><span>当前房间</span><b id="rooms">—</b></article>
+<article><span>已完成对局</span><b id="completed">—</b></article>
+</div>
+<section><div class="row"><h2>房间</h2><small id="state"></small></div><div id="roomTable" class="scroll"></div></section>
+<section>
+<div class="row"><h2>联机玩家</h2><input id="search" type="search" aria-label="搜索玩家" placeholder="昵称或玩家编号" maxlength="40"></div>
+<div class="scroll" id="playerTable"></div>
+<nav id="pager"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></nav>
+</section>
+<section><div class="row"><h2>最近对局</h2><small>最近 30 场 · 不含单人演练</small></div><div class="scroll" id="gameTable"></div></section>
+<div class="footer"><p id="path"></p><p>仅供本机管理。玩家按浏览器凭据区分，昵称可重复。胜负统计只计算正常结算的联机对局。</p>
+<p>备份保存在数据库旁的 backups 目录，包含私人存档，请妥善保管。迁移时先停止服务，在空数据目录内将备份命名为 rooms.db 后再启动。</p></div>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+const fmt=t=>new Date(t).toLocaleString('zh-CN',{hour12:false})
+const statuses={lobby:'等候中',draft:'选将中',classic:'对战中',end:'已结束',playing:'对战中',finished:'已结束',aborted:'中止'}
+function table(id,columns,rows,empty){
+ const wrap=$(id)
+ if(!rows.length){const p=document.createElement('p');p.className='empty';p.textContent=empty;wrap.replaceChildren(p);return}
+ const grid=document.createElement('table')
+ for(const [i,row] of [columns,...rows].entries()){
+  const tr=document.createElement('tr')
+  for(const x of row){
+   const cell=document.createElement(i?'td':'th')
+   cell.textContent=String(x);tr.append(cell)
+  }
+  grid.append(tr)
+ }
+ wrap.replaceChildren(grid)
+}
+let page=0,timer,serial=0
+const headers={'x-sgs-admin':'1'}
+async function refresh(){
+ const id=++serial
+ try{
+  const res=await fetch('/manage/status?page='+page+'&q='+encodeURIComponent($('search').value),{headers,cache:'no-store'})
+  if(!res.ok)throw Error()
+  const data=await res.json()
+  if(id!==serial)return
+  $('net').textContent='v'+data.version+'　·　'+(data.addresses.join('　')||'仅限本机')
+  $('state').className='';$('state').textContent='● 服务正常　'+new Date().toLocaleTimeString()+' 更新'
+  $('users').textContent=data.counts.users
+  $('online').textContent=data.online
+  $('rooms').textContent=data.rooms.length
+  $('completed').textContent=data.counts.completed
+  $('path').textContent='SQLite · '+data.path+'　 服务启动于 '+fmt(data.startup)+'　 自动备份 · '+data.autoStatus
+  table('roomTable',['房间号','阶段','在线真人','真人席位','总席位','最近更新'],data.rooms.map(r=>[r.code,statuses[r.phase],r.online,r.humans,r.size,fmt(r.updated)]),'当前没有房间')
+  table('playerTable',['昵称','玩家编号','完赛','胜','负','平','提前离开','首次入席','最近入席'],data.users.map(u=>[u.name,u.id,u.games,u.wins,u.games-u.wins-u.draws,u.draws,u.departures,fmt(u.created),fmt(u.last_seen)]),'没有匹配的玩家')
+  table('gameTable',['开始时间','房间号','模式','人数','状态','获胜方','结束时间'],data.games.map(g=>[fmt(g.started),g.room_code,g.mode,g.size,statuses[g.status],g.winner||'—',g.ended?fmt(g.ended):'—']),'还没有联机对局')
+  $('prev').disabled=page===0;$('next').disabled=(page+1)*25>=data.total
+  $('page').textContent='第 '+(page+1)+' 页 · 共 '+data.total+' 人'
+ }catch{$('state').className='bad';$('state').textContent='连接中断，保留上次数据'}
+}
+$('prev').onclick=()=>{page--;refresh()}
+$('next').onclick=()=>{page++;refresh()}
+$('search').oninput=()=>{page=0;clearTimeout(timer);timer=setTimeout(refresh,220)}
+$('refresh').onclick=refresh
+$('backup').onclick=async()=>{
+ $('backup').disabled=true
+ try{
+  const r=await fetch('/manage/backup',{method:'POST',headers})
+  const d=await r.json()
+  $('note').textContent=r.ok?'已校验备份　'+d.file:d.error
+ }catch{$('note').textContent='未收到备份确认，请检查服务和备份目录。'}
+ finally{$('backup').disabled=false}
+}
+refresh();setInterval(()=>{if(!document.hidden)refresh()},5000)
+</script>
+</body>
+</html>

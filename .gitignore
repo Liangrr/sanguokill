@@ -1,0 +1,26 @@
+node_modules/
+dist/
+var/
+.DS_Store
+*.log
+release/
+
+# Local data, credentials and editor settings
+.env
+.env.*
+!.env.example
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.pem
+*.key
+.npmrc
+.idea/
+.vscode/
+
+# Keep working artwork and generation notes local. Runtime assets live in public/.
+/art/
+/art-prompts.txt
