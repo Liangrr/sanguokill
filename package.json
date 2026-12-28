@@ -2,6 +2,7 @@
   "name": "sanguokill",
   "description": "自制三国题材 H5 卡牌游戏，支持 2～12 人、单人演练和局域网好友联机。",
   "version": "0.9.2",
+  "license": "MIT",
   "type": "module",
   "private": true,
   "engines": {

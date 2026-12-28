@@ -32,6 +32,20 @@ try{
  execFileSync('unzip',['-q',archive,'-d',folder])
  assert.ok(existsSync(join(game,'启动游戏.command')))
  assert.ok(!existsSync(join(game,'var')))
+ const packaged=file=>readFileSync(join(game,file),'utf8')
+ assert.equal(JSON.parse(packaged('package.json')).license,'MIT')
+ assert.equal(JSON.parse(packaged('package-lock.json')).packages[''].license,'MIT')
+ for(const file of ['LICENSE','NOTICE.txt'])assert.equal(packaged(file),readFileSync(file,'utf8'))
+ assert.equal(packaged('dist/LICENSE.txt'),packaged('LICENSE'))
+ assert.equal(packaged('dist/NOTICE.txt'),packaged('NOTICE.txt'))
+ assert.equal(packaged('dist/MaShanZheng-LICENSE.txt'),readFileSync('public/MaShanZheng-LICENSE.txt','utf8'))
+ const notices=packaged('dist/THIRD-PARTY-LICENSES.txt')
+ for(const name of ['@vue/runtime-dom','lucide-vue-next','qrcode','socket.io-client','engine.io-client','engine.io-parser','@socket.io/component-emitter']){
+   const dir=join('node_modules',name)
+   const file=readdirSync(dir).find(f=>/^license/i.test(f))
+   const {version,license}=JSON.parse(readFileSync(join(dir,'package.json'),'utf8'))
+   assert.ok(notices.includes(name+' '+version+' ('+license+')\n\n'+readFileSync(join(dir,file),'utf8').trim()),name)
+ }
  await start()
  const addr=(await (await fetch(base+'/invite-base')).json()).address
  assert.ok(addr)
@@ -49,6 +63,19 @@ try{
  const p=await page()
  await p.evaluate(()=>document.fonts.ready)
  await p.screenshot({path:'var/guest8.jpg',quality:91})
+ await p.getByRole('button',{name:'玩法说明'}).click()
+ await p.getByText('开源许可与免责声明',{exact:true}).click()
+ const links=p.getByRole('navigation',{name:'许可文件'}).getByRole('link')
+ assert.equal(await links.count(),4)
+ for(const link of await links.all()){
+   const href=await link.getAttribute('href')
+   const res=await fetch(base+href)
+   assert.equal(res.status,200)
+   assert.match(res.headers.get('content-type'),/^text\/plain/)
+   assert.equal(await res.text(),packaged('dist'+href))
+ }
+ await p.getByRole('button',{name:'关闭',exact:true}).click()
+ console.log('离线包和游戏内的 MIT、免责声明、字体与前端依赖许可核验通过')
  // Keep all seats human so no automatic move changes the hand between reads.
  await p.getByText('对局人数',{exact:true}).click()
  await p.locator('.counts').getByRole('button',{name:'2 人',exact:true}).click()

@@ -8,6 +8,7 @@ import {pack} from '../shared/classic'
 import PaperCard from './PaperCard.vue'
 import GeneralFace from './GeneralFace.vue'
 const p=defineProps<{roster:boolean,canPick:boolean}>()
+const built=import.meta.env.PROD
 const preview=ref(''),revision=ref(0)
 const demos=computed(()=>p.roster?[...skills]:Object.keys(catalog))
 const previewHero=computed(()=>heroes.findIndex(h=>h.skills.some(([n])=>n.split('（')[0]===preview.value)))
@@ -54,6 +55,16 @@ function pick(i:number){
       <p>联机出牌、弃牌或观星每次 40 秒，其余选择 15 秒。超时结束出牌、放弃响应或自动完成必选项。演练不限时。超过 240 个角色回合判为和局。</p>
     </details>
     <details v-for="[name,lines] of reference" :key="name"><summary>{{name}}</summary><p v-for="l in lines" :key="l">{{l}}</p></details>
+    <details class="projectNotices"><summary>开源许可与免责声明</summary>
+      <p>本游戏为非官方自制版。原创代码采用 MIT 许可，允许商用、修改和闭源使用。复制或分发代码或其实质性部分时，请保留版权声明和许可声明。</p>
+      <p>品牌、美术素材和第三方内容需另行核实使用权限。软件按现状提供，免责范围以适用法律为限。</p>
+      <nav aria-label="许可文件">
+        <a href="/LICENSE.txt" target="_blank" rel="noopener">MIT 许可原文</a>
+        <a href="/NOTICE.txt" target="_blank" rel="noopener">完整免责声明</a>
+        <a href="/MaShanZheng-LICENSE.txt" target="_blank" rel="noopener">字体许可</a>
+        <a v-if="built" href="/THIRD-PARTY-LICENSES.txt" target="_blank" rel="noopener">前端依赖许可</a>
+      </nav>
+    </details>
     <h3>卡牌图鉴 · 42 种</h3>
   </div>
   <div class="previewBar">
@@ -82,6 +93,8 @@ function pick(i:number){
 </template>
 
 <style>
+.projectNotices nav{display:flex;flex-wrap:wrap;gap:0 1em}
+.projectNotices a{color:var(--gold);line-height:2.6;text-underline-offset:3px}
 .previewBar{display:flex;align-items:center;gap:8px;margin:12px 0}
 .previewBar select,.previewBar button{background:#161c1e;border:1px solid #af9865aa;border-radius:4px;color:var(--gold);font:14px var(--serif);height:37px;min-height:37px;padding:0 .74em}
 .previewBar select{flex:auto;min-width:0}
