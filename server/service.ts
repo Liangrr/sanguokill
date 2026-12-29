@@ -1,16 +1,27 @@
 import {Server} from 'socket.io'
 import type {Server as HttpServer,IncomingMessage} from 'node:http'
-import {randomBytes,randomInt} from 'node:crypto'
+import {promisify} from 'node:util'
+import {randomBytes,randomInt,scrypt,timingSafeEqual} from 'node:crypto'
 import {digest,openStore,protect} from './storage.ts'
 import type {RecordRoom} from './storage.ts'
 import {check} from '../shared/validation.ts'
-import {heroIds} from '../shared/book.ts'
-import {room,snapshot,command,guest,expire,convertToBot,dealOffers} from '../shared/room.ts'
+import {readPool,standardPool,allHeroIds} from '../shared/pool.ts'
+import {heroIds,officers} from '../shared/book.ts'
+import {room,snapshot,command,guest,expire,convertToBot,dealOffers,publicBoard,presence,syncPresence,remapReceipts} from '../shared/room.ts'
 import type {Intent,Variant} from '../shared/room.ts'
+import {nickname} from '../shared/chat.ts'
 import {RoomChat} from './chat.ts'
 import type {ChatSend,ChatReply,ChatState} from '../shared/chat.ts'
 
-type Request={seat?:number,key?:number,difficulty?:Intent['difficulty'],allowHeroPick?:boolean,variant?:Variant,op:'kick'|'create'|'join'|'resume'|'recover'|'leave'|'play',size:number,name:string,avatar?:number,code:string,token:string,action:Intent}
+const derive=promisify(scrypt)
+async function roomPassword(input:unknown,saved?:RecordRoom['password']){
+  check(typeof input==='string'&&input.length>=4&&input.length<=32&&input.trim()===input,'房间口令需为 4 至 32 个字符，首尾不能有空格')
+  const salt=saved?.salt??randomBytes(16).toString('hex')
+  const hash=await derive(input,salt,32) as Buffer
+  if(saved)check(timingSafeEqual(hash,Buffer.from(saved.hash,'hex')),'房间口令不正确')
+  return {salt,hash:hash.toString('hex')}
+}
+type Request={continueOnly?:boolean,phase?:string,password?:string,roster?:Intent['roster'],seat?:number,key?:number,difficulty?:Intent['difficulty'],allowHeroPick?:boolean,variant?:Variant,op:'watch'|'kick'|'create'|'join'|'resume'|'recover'|'away'|'leave'|'play',size:number,name:string,avatar?:number,code:string,token:string,action:Intent}
 export const makeToken=()=>randomBytes(24).toString('hex')
 export function device(req:IncomingMessage,port=req.socket.localPort){
   const name='sgs_guest_'+port
@@ -19,12 +30,14 @@ export function device(req:IncomingMessage,port=req.socket.localPort){
 }
 function playerName(v:unknown){
   check(typeof v==='string','昵称无效')
-  const n=v.trim().replace(/[\u0000-\u001f\u007f-\u009f]/g,'')
-  check(n.length>0&&Array.from(n).length<=10,'昵称需要 1 至 10 个字')
+  const n=nickname(v)
+  check(n.length>0,'昵称需要 1 至 10 个字')
   return n
 }
 export function service(server:HttpServer,path:string){
   const store=openStore(path)
+  const watchers=new Map<string,string>()
+  let deriving=0
   const live=new Map<string,RecordRoom>()
   const chats=new Map<string,RoomChat>()
   const links=new Map<string,string>(),away=new Map<string,number>()
@@ -38,6 +51,10 @@ export function service(server:HttpServer,path:string){
     protect(rec)
     dealOffers(r)
     r.people.forEach((p,i)=>{if(!p.bot){p.online=false;away.set(rec.keys[i],Date.now())}})
+    const wasPaused=!!r.paused
+    syncPresence(r,Math.min(Date.now(),rec.updated))
+    // After an unclean stop, record the pause before anyone rejoins. Keep the original expiry.
+    if(r.paused&&!wasPaused)store.save(rec)
     live.set(r.code,rec)
   }
   function save(rec:RecordRoom){
@@ -48,6 +65,8 @@ export function service(server:HttpServer,path:string){
   function broadcast(rec:RecordRoom){
     const {r,keys}=rec
     live.set(r.code,rec)
+    const audience=[...watchers].filter(([,code])=>code===r.code).map(([id])=>id)
+    if(audience.length)io.to(audience).emit('observe',publicBoard(r))
     if(!chats.has(r.code))chats.set(r.code,new RoomChat())
     const chat=chats.get(r.code)!
     chat.sync(rec)
@@ -78,20 +97,30 @@ export function service(server:HttpServer,path:string){
   function destroy(rec:RecordRoom,left?:number){
     store.remove(rec.r.code,rec.gameId,left);live.delete(rec.r.code)
     chats.delete(rec.r.code)
+    for(const [id,code] of watchers)if(code===rec.r.code){io.to(id).emit('closed');watchers.delete(id)}
     rec.keys.forEach(t=>{links.delete(t);away.delete(t)})
   }
   function remove(current:RecordRoom,i:number){
     const rec=structuredClone(current)
     const {r,keys}=rec,oldHost=keys[r.host],oldKey=keys[i]
     if(r.phase==='lobby'||r.phase==='end'){
-      if(r.phase==='lobby'){keys.splice(i,1);rec.players?.splice(i,1);r.people.splice(i,1)}
+      if(r.phase==='lobby'){
+        const before=[...r.people]
+        keys.splice(i,1);rec.players?.splice(i,1);r.people.splice(i,1)
+        remapReceipts(r,before)
+      }
       else{keys[i]='';r.people[i].bot=true;r.people[i].online=false}
     }else{keys[i]='';convertToBot(r,i)}
     if(!keys.some(Boolean))return destroy(current,r.phase==='classic'?i:undefined)
     r.host=keys.indexOf(oldHost)
     if(r.host<0)r.host=keys.findIndex((k,j)=>!!k&&r.people[j].online)
     if(r.host<0)r.host=keys.findIndex(Boolean)
-    if(r.phase==='lobby')r.key++
+    if(r.phase==='lobby'){
+      if(oldHost===oldKey)r.people[r.host].ready=false
+      dealOffers(r)
+      r.key++
+    }
+    syncPresence(r)
     save(rec)
     links.delete(oldKey);away.delete(oldKey)
   }
@@ -115,10 +144,13 @@ export function service(server:HttpServer,path:string){
     const deviceKey=device(socket.request,typeof endpoint==='object'&&endpoint?endpoint.port:undefined).key
     const guestKey=deviceKey||digest(makeToken())
     let token='',code='',count=0,last=0
-    function leave(){
+    let checking=false,nextTry=0
+    function leave(phase?:string){
+      watchers.delete(socket.id)
       const rec=live.get(code)
       if(rec&&links.get(token)===socket.id){
         const i=rec.keys.indexOf(token)
+        check(!phase||rec.r.phase===phase,'对局阶段已变化，请重新确认离开')
         if(i>=0)remove(rec,i)
       }
       token=code=''
@@ -138,13 +170,34 @@ export function service(server:HttpServer,path:string){
         ack({ok:true})
       }catch(e){ack({ok:false,error:e instanceof Error?e.message:'消息发送失败'})}
     })
-    socket.on('request',(obj:Request,ack:(data:unknown)=>void)=>{
+    socket.on('request',async(obj:Request,ack:(data:unknown)=>void)=>{
       if(typeof ack!=='function')return
       try{
         if(Date.now()-last>1000){count=0;last=Date.now()}
         check(++count<=24,'操作过快')
         check(obj&&typeof obj.op==='string','请求无效')
-        if(obj.op==='leave'){leave();return ack({ok:true})}
+        check(!checking,'正在核对房间口令')
+        if(obj.op==='leave'){leave(obj.phase);return ack({ok:true})}
+        check(!watchers.has(socket.id),'观战中不能操作座位')
+        if(obj.op==='away'){
+          const current=live.get(code)
+          check(current&&token&&links.get(token)===socket.id,'请重新进入房间')
+          const now=Date.now(),rec=structuredClone(expireIfDue(current,now))
+          const i=rec.keys.indexOf(token)
+          check(i>=0&&!rec.r.people[i].bot&&['classic','draft'].includes(rec.r.phase),'仅选将或对战时可以暂离')
+          check(deviceKey&&rec.players?.[i]&&store.player(deviceKey)?.id===rec.players[i],'当前浏览器无法回座，已保留连接')
+          // Keep the seat and its resume token. A lost acknowledgement can still reconnect.
+          presence(rec.r,i,false,now,1200)
+          rec.updated=now
+          store.save(rec)
+          links.delete(token)
+          away.set(token,now)
+          token=code=''
+          delete socket.data.cursor
+          delete socket.data.roster
+          broadcast(rec)
+          return ack({ok:true})
+        }
         if(obj.op==='kick'){
           const rec=live.get(code),j=obj.seat
           check(rec&&links.get(token)===socket.id&&rec.r.phase==='lobby'&&rec.keys[rec.r.host]===token&&rec.r.key===obj.key,'只能由房主在等待时移除玩家')
@@ -166,7 +219,9 @@ export function service(server:HttpServer,path:string){
             for(const list of [copy.keys,copy.players!])[list[a],list[b]]=[list[b],list[a]]
           }
           if(copy.r.phase==='lobby'&&current.r.phase==='end'){
-            copy.r.people=copy.r.people.filter((_,j)=>!!copy.keys[j])
+            const before=copy.r.people
+            copy.r.people=before.filter((_,j)=>!!copy.keys[j])
+            remapReceipts(copy.r,before)
             copy.players=copy.players?.filter((_,j)=>!!copy.keys[j])
             copy.keys=copy.keys.filter(Boolean);copy.r.host=copy.keys.indexOf(token)
           }
@@ -175,7 +230,28 @@ export function service(server:HttpServer,path:string){
         check(!token,'已经在房间中')
         let rec:RecordRoom,raw=makeToken(),oldKey=''
         let registration:Parameters<typeof store.save>[1]
+        const creating=obj.op==='create'
+        const targetKey=!creating&&['join','watch'].includes(obj.op)?live.get(obj.code)?.password:undefined
+        let password:RecordRoom['password']
+        if(targetKey||creating&&obj.password){
+          check(Date.now()>=nextTry&&deriving<4,'请稍后重试口令')
+          nextTry=Date.now()+650;checking=true;deriving++
+          try{password=await roomPassword(obj.password??'',targetKey)}finally{checking=false;deriving--}
+          if(!socket.connected)return
+        }
+        // Another tab may have claimed this device's seat during the asynchronous check.
         const account=store.player(guestKey)
+        if(obj.op==='join'||obj.op==='watch'){
+          const room=live.get(obj.code)
+          check(room&&room.password?.hash===targetKey?.hash,'房间不存在或已关闭')
+          check(!account||!room.players?.some((id,i)=>id===account.id&&room.keys[i]),'已经入席，请从我的战绩回座')
+          if(obj.op==='watch'){
+            check([...watchers.values()].filter(c=>c===obj.code).length<32,'观战席已满')
+            watchers.set(socket.id,obj.code)
+            socket.emit('observe',publicBoard(room.r))
+            return ack({ok:true,code:obj.code})
+          }
+        }
         if(obj.op==='create'||obj.op==='join'){
           check(deviceKey||socket.handshake.auth?.client!=='h5','需允许本站使用 Cookie 才能记录联机席位')
           const name=playerName(obj.name)
@@ -184,6 +260,16 @@ export function service(server:HttpServer,path:string){
             let id:string
             do{id=String(randomInt(100000,1000000))}while(live.has(id))
             rec={r:room(id,obj.size,name,obj.variant),keys:[],hashed:true,players:[],updated:Date.now()}
+            if(password){rec.password=password;rec.r.locked=true}
+            if(obj.roster!==undefined){
+              check(rec.r.variant==='classic','国战仅使用基础双将')
+              rec.r.roster=readPool(obj.roster,rec.r.size)
+            }
+            if(rec.r.variant==='classic'&&store.bans.length){
+              const pool=rec.r.roster??standardPool()
+              rec.r.serverBans=[...store.bans]
+              rec.r.roster=readPool({...pool,bans:[...new Set([...pool.bans,...store.bans])]},rec.r.size)
+            }
             if(rec.r.variant==='classic'&&obj.allowHeroPick!==undefined){
               check(typeof obj.allowHeroPick==='boolean','选将设置无效')
               rec.r.allowHeroPick=obj.allowHeroPick
@@ -197,7 +283,7 @@ export function service(server:HttpServer,path:string){
             rec=structuredClone(target)
             rec.r.people.push(guest(name));rec.r.key++
           }
-          if(obj.op==='create'&&obj.difficulty&&['easy','normal','hard'].includes(obj.difficulty))rec.r.difficulty=obj.difficulty
+          if(obj.op==='create'&&obj.difficulty&&['easy','normal','hard','expert'].includes(obj.difficulty))rec.r.difficulty=obj.difficulty
           dealOffers(rec.r)
           const avatar=obj.avatar!=null&&heroIds.includes(obj.avatar)?obj.avatar:0
           registration={seat:rec.keys.length,digest:guestKey,name,avatar}
@@ -211,10 +297,15 @@ export function service(server:HttpServer,path:string){
             ?(account?rec.players!.indexOf(account.id):-1)
             :(typeof obj.token==='string'&&obj.token?rec.keys.indexOf(digest(obj.token)):-1)
           check(i>=0&&rec.keys[i]&&!rec.r.people[i].bot,'席位已过期，请重新加入')
+          if(obj.op==='recover'&&obj.continueOnly){
+            check(!rec.r.people[i].online,'已在其他页面回座，可从我的战绩切换')
+            check(rec.r.phase==='classic'||rec.r.phase==='draft','该局已结束，请查看我的战绩')
+          }
           oldKey=rec.keys[i]
           if(obj.op==='resume')raw=obj.token
           else rec.keys[i]=digest(raw)
-          rec.r.people[i].online=true
+          if(rec.r.phase==='classic')expire(rec.r)
+          presence(rec.r,i,true)
           if(rec.players?.[i])store.seen(rec.players[i]!)
           expire(rec.r)
         }
@@ -236,13 +327,14 @@ export function service(server:HttpServer,path:string){
       }
     })
     socket.on('disconnect',()=>{
+      watchers.delete(socket.id)
       if(!token||links.get(token)!==socket.id)return
       links.delete(token);away.set(token,Date.now())
       const rec=live.get(code)
       if(rec){
         const i=rec.keys.indexOf(token)
         if(i>=0){
-          rec.r.people[i].online=false
+          presence(rec.r,i,false)
           try{save(rec)}catch{console.error('无法保存离线状态')}
         }
       }
@@ -253,18 +345,31 @@ export function service(server:HttpServer,path:string){
     if(!p)return null
     const rooms=[...live.values()].flatMap(({r,players,keys})=>{
       const i=players?.indexOf(p.id)??-1
-      return i>=0&&keys[i]?[{code:r.code,phase:r.phase,size:r.size,online:r.people[i].online}]:[]
+      return i>=0&&keys[i]?[{code:r.code,phase:r.phase,size:r.size,online:r.people[i].online,paused:!!r.paused}]:[]
     })
     return {...p,rooms}
   }
   function summary(search:string,page:number){
     const online=new Set<string>()
-    const rooms=[...live.values()].map(({r,players,updated})=>{
+    const rooms=[...live.values()].map(({r,players,updated,gameId})=>{
       const seats=r.people.filter(p=>!p.bot)
       players?.forEach((id,i)=>{if(id&&r.people[i]?.online&&!r.people[i].bot)online.add(id)})
-      return {code:r.code,phase:r.phase,size:r.size,humans:seats.length,online:seats.filter(p=>p.online).length,updated}
+      return {paused:!!r.paused,match:r.phase==='classic'?gameId:undefined,key:r.key,locked:!!r.locked,watchers:[...watchers.values()].filter(code=>code===r.code).length,code:r.code,phase:r.phase,size:r.size,humans:seats.length,online:seats.filter(p=>p.online).length,updated}
     })
-    return {...store.summary(search,page),rooms,online:online.size}
+    return {...store.summary(search,page),rooms,online:online.size,bans:store.bans,heroes:allHeroIds.map(id=>({id,name:officers[id].name}))}
   }
-  return {io,profile,summary,report:store.report,health:store.health,backup:store.backup,close:async()=>{clearInterval(timer);await io.close();store.close()}}
+  function ban(ids:number[],expected:string){
+    check(expected===store.bans.join(','),'禁将配置已变化，请刷新页面')
+    check(ids.length<=allHeroIds.length&&ids.every(id=>allHeroIds.includes(id))&&new Set(ids).size===ids.length,'禁将编号无效')
+    store.setBans(ids);store.bans=ids
+  }
+  function closeRoom(code:string,key:number,updated:number,match?:string){
+    const rec=live.get(code)
+    // Active bots advance faster than the status polling interval. Guard by game, not by move.
+    check(rec&&(match?rec.r.phase==='classic'&&rec.gameId===match:rec.r.key===key&&rec.updated===updated),'房间状态已变化，请刷新再操作')
+    const ids=rec.keys.flatMap(t=>links.has(t)?[links.get(t)!]:[])
+    destroy(rec)
+    if(ids.length)io.to(ids).emit('closed')
+  }
+  return {io,profile,summary,ban,closeRoom,report:store.report,health:store.health,backup:store.backup,close:async()=>{clearInterval(timer);await io.close();store.close()}}
 }

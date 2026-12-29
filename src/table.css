@@ -315,3 +315,19 @@
 .classicBoard .localSeat.marked .yourTarget{background:#783419ef;color:#fff6b2;border-color:#ffce76}
 .classicBoard.upright .counterActions{gap:4px}
 .classicBoard.upright .counterActions button{font-size:clamp(11px,3.3vw,17px);padding-inline:.15em;flex:1}
+.heroMarks{position:absolute;right:1%;top:24%;display:grid;justify-items:end;gap:1px;font:500 9cqw/1.35 var(--serif)}
+.heroMarks i{padding:0 3px;background:#28172aea;border:1px solid #f9d19e80;color:#ffdf98;border-radius:3px}
+.inspected{position:relative;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:5px;max-width:78%;background:#07191eee;padding:10px;border-radius:6px;border:1px solid var(--hair);font-size:14px;color:var(--gold);max-height:100%;overflow:auto;pointer-events:auto}
+.inspected b{width:100%;text-align:center}.inspected span{background:#f2dfbc;color:#251611;padding:5px;border-radius:4px}.inspected span.heart{color:#b12d1a}
+.counterPref{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px;color:var(--gold);font-size:15px}
+.counterPref select{padding:7px 9px;background:#0f242e;border:1px solid var(--hair);border-radius:5px;color:inherit;font:inherit}
+.abilityState,.effects button small,.prefTag{color:#a4ead0;font-size:12px}
+.effects button small{display:block;font-size:10px}
+.choosing .seatBox.eligible .portraitPanel{outline:2px solid #ffe69d;box-shadow:0 0 15px #ffbf4799}
+.upright.bigTable .seatNo{display:block;top:auto;bottom:1px;right:1px;left:auto;width:auto;border-radius:3px;padding:1px 3px;background:#08161bdd;font-size:10px}
+.upright.bigTable .seatInfo{width:32cqw;height:32cqw}
+.upright.bigTable .classicHand{scroll-snap-type:x proximity;scroll-padding-inline:5px}
+.upright.bigTable .playCard{scroll-snap-align:start}
+.upright .selfRow .verbs button,.upright .selfRow .effects button{min-height:29px}
+.upright .cTip{overscroll-behavior:contain}
+@media(max-height:400px){.effects button small{display:none}.prefTag{font-size:9px}}

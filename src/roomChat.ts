@@ -1,3 +1,4 @@
+import {tabStore} from './browserStorage'
 import {computed,reactive,ref,shallowRef,watch} from 'vue'
 import type {Ref} from 'vue'
 import type {Socket} from 'socket.io-client'
@@ -34,7 +35,7 @@ export function createRoomChat(socket:Socket,snap:Ref<Snap|null>,offline:Ref<boo
     if(!channel.value||!self.value)return
     // Only store local preferences and a cursor. Messages and drafts stay in memory.
     const data:Prefs={channel:channel.value,self:self.value,read:read.value,muted:muted.value}
-    try{sessionStorage.setItem(prefsKey,JSON.stringify(data))}catch{}
+    try{tabStore.setItem(prefsKey,JSON.stringify(data))}catch{}
   }
   function markRead(){
     if(!opened.value||document.hidden)return
@@ -57,7 +58,7 @@ export function createRoomChat(socket:Socket,snap:Ref<Snap|null>,offline:Ref<boo
     if(fresh){
       read.value=lines.value.at(-1)?.seq??0
       try{
-        const prefs=JSON.parse(sessionStorage.getItem(prefsKey)||'null') as Prefs|null
+        const prefs=JSON.parse(tabStore.getItem(prefsKey)||'null') as Prefs|null
         if(prefs?.channel===state.channel&&prefs.self===self.value&&Array.isArray(prefs.muted)){
           muted.value=prefs.muted
           read.value=prefs.read
@@ -80,7 +81,6 @@ export function createRoomChat(socket:Socket,snap:Ref<Snap|null>,offline:Ref<boo
   watch(snap,(s,old)=>{
     if(!s?.code){
       reset()
-      try{sessionStorage.removeItem(prefsKey)}catch{}
       return
     }
     if(s.phase!==old?.phase)clearBubbles()
@@ -111,5 +111,6 @@ export function createRoomChat(socket:Socket,snap:Ref<Snap|null>,offline:Ref<boo
       if(room===channel.value)sending.value=false
     }
   }
-  return reactive({opened,draft,visible,muted,members,self,unread,sending,error,enabled,dead,bubbles,toggleMute,send})
+  function forgetPrefs(){tabStore.removeItem(prefsKey)}
+  return reactive({forgetPrefs,opened,draft,visible,muted,members,self,unread,sending,error,enabled,dead,bubbles,toggleMute,send})
 }

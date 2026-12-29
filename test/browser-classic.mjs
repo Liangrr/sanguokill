@@ -16,6 +16,9 @@ async function page(width,height,n){
 }
 async function exit(p){
  await p.locator('.back').click()
+ await p.locator('.modal').waitFor()
+ const permanent=p.getByRole('button',{name:'永久退出',exact:true})
+ if(await permanent.count())await permanent.click()
  await text(p,'确认离开').click()
  await text(p,'单人演练').waitFor()
 }

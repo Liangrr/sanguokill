@@ -95,6 +95,7 @@ try{
   await close(g)
   for(const p of [h,g]){
     await p.locator('.sideKeys .back').click()
+    await click(p,'永久退出')
     await click(p,'确认离开')
   }
   await btn(g,'单人演练').waitFor()

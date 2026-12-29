@@ -1,3 +1,4 @@
+import {expansions} from './expansion.ts'
 // Structured game content extracted from the supplied handbook.
 const handbook=[
   {
@@ -363,7 +364,7 @@ const handbook=[
 ]
 // 存档、回放和头像使用 officers 的固定编号。新增武将只追加，保留 25 号袁绍。
 export const deputyId=handbook.length
-export const officers=[...handbook,
+const standard=[...handbook,
   {name:'袁绍',hp:4,team:'群',female:false,skills:[['聚众','结束阶段开始时，若你的手牌少于两张，可摸一张牌。']]},
   {name:'华雄',hp:6,team:'群',female:false,skills:[
     ['耀武','锁定技。红色【杀】对你造成伤害时，使用者选择摸一张牌或回复一点体力。']
@@ -373,7 +374,8 @@ export const officers=[...handbook,
     ['同疾','锁定技。手牌多于体力时，攻击范围覆盖你的其他角色只能对你使用【杀】。']
   ]}
 ]
-export const heroes=officers.map((h,id)=>({...h,id})).filter(h=>h.id!==deputyId)
+export const officers=[...standard.map(o=>({...o,person:o.name,group:0})),...expansions(standard)]
+export const heroes=standard.map((h,id)=>({...h,id})).filter(h=>h.id!==deputyId)
 export const heroIds=heroes.map(h=>h.id)
 export const originalIds=handbook.map((_,i)=>i)
 export const catalog:Record<string,{type:string,range:number,text:string}>={

@@ -1,9 +1,10 @@
+import {preferencesStore} from './browserStorage'
 import {ref} from 'vue'
 import {officers} from '../shared/book'
 import type {TableEvent} from '../shared/classic'
 
-export const battleSound=ref(localStorage.getItem('battleSound')==='1')
-export const voice=ref(localStorage.getItem('skillVoice')==='1')
+export const battleSound=ref(preferencesStore.getItem('battleSound')==='1')
+export const voice=ref(preferencesStore.getItem('skillVoice')==='1')
 const skills=new Set(officers.flatMap(h=>h.skills.map(s=>s[0].split('（')[0])))
 let ctx:AudioContext|undefined
 export function unlock(){
@@ -40,7 +41,7 @@ function sound(guard=false){
 }
 export function toggleSound(){
   battleSound.value=!battleSound.value
-  localStorage.setItem('battleSound',battleSound.value?'1':'0')
+  preferencesStore.setItem('battleSound',battleSound.value?'1':'0')
   unlock()
   if(battleSound.value)void ctx?.resume().then(()=>sound()).catch(()=>{})
 }
@@ -55,7 +56,7 @@ function speak(name:string){
 export function toggleVoice(){
   if(!voice.value&&!localVoice())return false
   voice.value=!voice.value
-  localStorage.setItem('skillVoice',voice.value?'1':'0')
+  preferencesStore.setItem('skillVoice',voice.value?'1':'0')
   if(voice.value)speak('武将技能')
   return true
 }

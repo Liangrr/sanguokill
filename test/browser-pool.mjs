@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict'
+import {chromium} from 'playwright-core'
+const browser=await chromium.launch({channel:'chrome',args:['--no-proxy-server']})
+const url=process.env.GAME_URL||'http://127.0.0.1:4173/'
+const errors=[]
+async function page(width,height){
+  const p=await browser.newPage({viewport:{width,height},isMobile:width<600,hasTouch:width<600})
+  p.on('pageerror',e=>errors.push(e.message))
+  p.setDefaultTimeout(5000)
+  await p.goto(url)
+  await p.locator('.setup .poolEntry').waitFor()
+  await p.evaluate(()=>document.fonts.ready)
+  return p
+}
+async function fits(p){
+  assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1&&[...document.querySelectorAll('.modal,.poolBox')].every(e=>e.scrollWidth<=e.clientWidth+1)))
+}
+const click=(p,t)=>p.getByRole('button',{name:t,exact:true}).click()
+async function shot(p,name){
+  await p.evaluate(async()=>{
+    const images=[...document.querySelectorAll('.heroArt,.painting')].map(el=>getComputedStyle(el).backgroundImage)
+    const urls=new Set(images.flatMap(s=>[...s.matchAll(/url\("([^"]+)"\)/g)].map(m=>m[1])))
+    await Promise.all([...urls].map(src=>{const image=new Image();image.src=src;return image.decode()}))
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+  })
+  await p.screenshot({path:'var/pool-'+name+'.jpg',quality:90})
+}
+async function exit(p){
+  await p.locator('button.back').first().click()
+  await p.locator('.modal').waitFor()
+  const permanent=p.getByRole('button',{name:'永久退出',exact:true})
+  if(await permanent.count())await permanent.click()
+  await click(p,'确认离开')
+  await p.locator('.setup .poolEntry').waitFor()
+}
+try{
+  const p=await page(390,844)
+  await shot(p,'home')
+  await p.locator('.setup .poolEntry').click()
+  await click(p,'纯 SP')
+  await fits(p)
+  await shot(p,'mobile')
+  await p.locator('.banToggle').click()
+  await click(p,'SP马超')
+  await click(p,'SP貂蝉')
+  assert.match(await p.locator('.warning').innerText(),/还差 1 席/)
+  assert.ok(await p.getByText('应用武将池').isDisabled())
+  await click(p,'SP貂蝉')
+  await click(p,'应用武将池')
+  await p.reload()
+  await click(p,'单人演练')
+  await p.locator('.heroOptions').waitFor()
+  assert.equal(await p.locator('.heroOptions button').count(),5)
+  assert.ok((await p.locator('.heroOptions strong').allInnerTexts()).every(n=>n.startsWith('SP')&&n!=='SP马超'))
+  await p.getByRole('button',{name:'SP赵云',exact:true}).click()
+  await shot(p,'sp')
+  await p.locator('.commit .primary').click()
+  await p.locator('.selfInfo .surname b').filter({hasText:'SP赵云'}).waitFor()
+  await fits(p)
+  await exit(p)
+  await p.locator('.classicSetup button').first().click()
+  await click(p,'神将')
+  assert.equal(await p.locator('.rosterBook button').count(),12)
+  await p.locator('.bookSearch').fill('龙魂')
+  await p.locator('.rosterBook button').click()
+  await p.reload()
+  await click(p,'单人演练')
+  await p.locator('.selfInfo .surname b').filter({hasText:'神赵云'}).waitFor()
+  await shot(p,'god')
+  await exit(p)
+  console.log('演练 · 手机选将、禁将、容量提示、指定神赵云、偏好恢复通过')
+  const host=await page(1280,800)
+  await host.locator('.setup .poolEntry').click()
+  await click(host,'混合场')
+  await shot(host,'desktop')
+  await click(host,'应用武将池')
+  await click(host,'创建房间')
+  const code=await host.locator('.lobbycode strong').innerText()
+  await click(p,'加入房间')
+  await p.getByPlaceholder('请输入房间码').fill(code)
+  await p.locator('form .primary').click()
+  await p.locator('.roomPool').filter({hasText:'混合场'}).click()
+  assert.equal(await p.locator('.seriesGrid button:disabled').count(),16)
+  await p.locator('.modal .close').click()
+  await click(p,'准备开战')
+  await host.locator('.roomPool').click()
+  await click(host,'全神场')
+  await click(host,'更新房间')
+  await p.locator('.roomPool').filter({hasText:'全神场'}).waitFor()
+  await click(p,'准备开战')
+  await host.locator('.waiting .primary').click()
+  await host.locator('.muster').waitFor()
+  await p.locator('.muster').waitFor()
+  const lord=await host.locator('.roleSeal').innerText()==='主公'?host:await p.locator('.roleSeal').innerText()==='主公'?p:null
+  if(lord){
+  assert.equal(await lord.locator('.heroOptions button').count(),5)
+  assert.ok((await lord.locator('.heroOptions strong').allInnerTexts()).every(n=>n.startsWith('神')))
+  await lord.locator('.commit .primary').click()
+  }
+  const other=lord===p?host:p
+  await other.locator('.heroOptions').waitFor()
+  const names=await other.locator('.heroOptions strong').allInnerTexts()
+  assert.equal(names.length,3)
+  await other.reload()
+  await other.locator('.heroOptions').waitFor()
+  assert.deepEqual(await other.locator('.heroOptions strong').allInnerTexts(),names)
+  await other.locator('.commit .primary').click()
+  if(!lord)await host.locator('.commit .primary').click()
+  for(const t of [host,p]){
+    await t.locator('.selfInfo').waitFor()
+    const all=await t.locator('.surname b').allInnerTexts()
+    assert.ok(all.length===5&&new Set(all).size===5&&all.every(n=>n.startsWith('神')),all)
+    await fits(t)
+  }
+  await shot(host,'table')
+  assert.deepEqual(errors,[])
+  console.log('好友房 · 房主改池、访客只读、清准备、主公选将、刷新续选、全神场开战通过')
+}finally{await browser.close()}

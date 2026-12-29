@@ -103,14 +103,21 @@ test('身份局独立客户端，带未完成操作的房间重启、逐席回�
     await act(lord,'choose',{hero:first[0]})
     assert.ok(others.every(i=>clients[i].s!.draft?.length===3))
     const offers=clients.map(c=>c.s!.draft)
-    const deadline=clients[0].s!.deadline
+    const deadline=clients[0].s!.deadline,disconnectedAt=Date.now()
+    let resumedDeadline=0
     for(const c of clients)c.socket.close()
     await app.close();app=await boot(path)
     for(let i=0;i<5;i++){
       clients[i]=app.client()
       assert.ok((await clients[i].send({op:'resume',token:auth[i],code})).ok)
       assert.deepEqual(clients[i].s!.draft,offers[i])
-      assert.equal(clients[i].s!.deadline,deadline)
+      const current=clients[i].s!.deadline
+      if(!i){
+        // Only time with zero humans is excluded. A second reconnect must not reset it.
+        assert.ok(current>=deadline&&current-deadline<=Date.now()-disconnectedAt+15)
+        resumedDeadline=current
+      }
+      assert.equal(current,resumedDeadline)
       assert.equal(clients[i].s!.selection!.role,original[i])
     }
     const requests=others.map(i=>clients[i].send({op:'play',action:{id:'pick'+i,key:clients[i].s!.key,type:'choose',hero:offers[i]![1]}}))

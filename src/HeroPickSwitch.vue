@@ -1,12 +1,12 @@
 <script setup lang="ts">
-defineProps<{enabled:boolean,identity:boolean,managing?:boolean,disabled?:boolean}>()
+defineProps<{enabled:boolean,identity:boolean,free?:boolean,managing?:boolean,disabled?:boolean}>()
 defineEmits<{change:[enabled:boolean]}>()
 </script>
 <template>
   <button class="pickSwitch" type="button" role="switch" aria-label="允许自选武将"
     :aria-checked="enabled" :disabled="disabled" @click="$emit('change',!enabled)">
     <span>{{managing?'':'好友房 · '}}允许自选武将
-      <small>{{!enabled?'开局时全员随机分配，房主也不例外。':identity?'开局后主公先五选一，其他人再三选一。':'准备前可三选一，未选则随机分配。'}}</small>
+      <small>{{!enabled?'开局时全员随机分配，房主也不例外。':free?(identity?'全池自选，主公先选，其他玩家随后确认。':'准备前全池自选，未选则随机分配。'):identity?'开局后主公最多五选一，其他人最多三选一。':'准备前最多三选一，未选则随机分配。'}}</small>
     </span>
     <span class="switchState" aria-hidden="true">{{enabled?'开':'关'}}<i/></span>
   </button>

@@ -3,14 +3,18 @@ import {computed,onUnmounted,ref,watch} from 'vue'
 import {Check,Crown,Hourglass} from 'lucide-vue-next'
 import type {Snap} from '../shared/room'
 import {officers} from '../shared/book'
+import {series} from '../shared/expansion'
 import {roleGoal} from '../shared/classic'
 import {portraitStyle} from './portraits'
 import {act,busy,delta,offline} from './session'
+import {favorites} from './preferences'
 import GeneralFace from './GeneralFace.vue'
 
 const props=defineProps<{s:Snap,selection:NonNullable<Snap['selection']>}>()
 const lordStage=computed(()=>props.selection.lordHero==null)
 const mine=computed(()=>props.selection.lord===props.s.me)
+const search=ref('')
+const filtered=computed(()=>(props.s.draft??[]).filter(id=>(officers[id].name+series[officers[id].group]+officers[id].skills.map(x=>x[0]).join('')).toLowerCase().includes(search.value.toLowerCase().trim())).sort((a,b)=>Number(favorites.value.includes(b))-Number(favorites.value.includes(a))))
 const preview=ref<number>()
 const replaced=ref(false)
 const hero=computed(()=>preview.value==null?undefined:officers[preview.value])
@@ -19,11 +23,13 @@ const timer=window.setInterval(()=>clock.value=Date.now(),200)
 onUnmounted(()=>clearInterval(timer))
 const left=computed(()=>Math.max(0,Math.ceil((props.s.deadline-clock.value-delta.value)/1000)))
 const locked=computed(()=>props.s.pick!=null)
+watch(()=>props.s.redraws,(n,old)=>{if(n!=null&&old!=null&&n<old){preview.value=undefined;replaced.value=false}})
 watch(()=>props.s.draft,(now,old)=>{
   if(!now){preview.value=undefined;return}
   if(old&&preview.value!=null&&!now.includes(preview.value))replaced.value=true
-  if(preview.value==null||!now.includes(preview.value))preview.value=now[0]
+  if(preview.value==null||!now.includes(preview.value))preview.value=filtered.value[0]??now[0]
 },{immediate:true})
+watch(search,()=>{if(!filtered.value.includes(preview.value!))preview.value=filtered.value[0]})
 function confirm(){
   if(preview.value!=null&&props.s.draft?.includes(preview.value)&&!replaced.value)
     void act('choose',{hero:preview.value})
@@ -43,24 +49,28 @@ function confirm(){
       <span>已选 {{selection.locked.length}} / {{s.size}}</span>
     </div>
     <template v-if="s.draft">
-      <div v-if="lordStage" class="subtitle">五选一 · 确认后其他玩家开始选将</div>
-      <div class="heroOptions" :class="{three:!lordStage}" :aria-label="lordStage?'五选一':'三选一'">
-        <button v-for="id in s.draft" :key="id" :aria-pressed="preview===id" :aria-label="officers[id].name"
+      <div v-if="lordStage" class="subtitle">{{s.roster?.free?'全池自选 · '+s.draft.length+' 张':s.draft.length===5?'五选一':s.draft.length+' 名候选'}} · 确认后其他玩家开始选将</div>
+      <input v-if="s.roster?.free" class="draftSearch" v-model="search" placeholder="搜索武将、系列或技能 · 收藏优先"/>
+      <button v-if="s.redraws" class="redraw" :disabled="busy||offline" @click="act('redraw')">换一批 · 余 {{s.redraws}} 次</button>
+      <div class="heroOptions" :class="{three:!lordStage,free:s.roster?.free}" :aria-label="s.roster?.free?'全池自选':s.draft.length===5?'五选一':s.draft.length===3?'三选一':s.draft.length+' 名候选'" >
+        <button v-for="id in filtered" :key="id" :aria-pressed="preview===id" :aria-label="officers[id].name"
           :disabled="busy||offline" @click="preview=id;replaced=false">
           <i class="painting" :style="portraitStyle(id)"></i>
           <span class="faction" :data-team="officers[id].team">{{officers[id].team}}</span>
+          <span v-if="officers[id].group" class="edition" :data-pack="officers[id].group">{{series[officers[id].group]}}</span>
           <Check v-if="preview===id" class="tick"/>
-          <strong>{{officers[id].name}}</strong>
+          <strong>{{favorites.includes(id)?'★ ':''}}{{officers[id].name}}</strong>
           <small>{{officers[id].hp+(mine?1:0)}} 体力</small>
         </button>
       </div>
+      <div class="subtitle" v-if="!filtered.length">无匹配武将</div>
       <section v-if="hero" class="techniques" aria-live="polite">
         <div v-for="[name,desc] of hero.skills" :key="name" :class="{inactive:!mine&&name.includes('主公技')}">
           <b>{{name}}</b>{{desc}}
         </div>
       </section>
       <div class="commit">
-        <button class="primary" :disabled="busy||offline||replaced||!hero||!!s.deadline&&!left" @click="confirm">确认出战 · {{hero?.name}}</button>
+        <button class="primary" :disabled="busy||offline||replaced||!hero||!filtered.includes(preview!)||!!s.deadline&&!left" @click="confirm">确认出战 · {{hero?.name}}</button>
         <small role="status">{{replaced?'有武将已被选走，已补发候选。请点选武将。':s.code?'超时自动从候选中随机选取':'点选武将查看技能，主公已加 1 点体力'}}</small>
       </div>
     </template>
@@ -73,12 +83,20 @@ function confirm(){
       <template v-else>
         <Crown class="crown"/>
         <strong>{{selection.lord+1}} 号位 · {{s.people[selection.lord].name}}</strong>
-        <span>主公确认后，你将收到三名候选武将</span>
+        <span>{{s.roster?.free?'主公确认后开放全池自选':'主公确认后，你将收到最多三名候选武将'}}</span>
       </template>
     </div>
   </main>
 </template>
 <style scoped>
+.draftSearch{padding:7px 12px;margin:5px 0;font-size:14px}
+.heroOptions.free{max-height:36svh;overflow:auto;padding:6px 3px;align-content:start;overscroll-behavior:contain}
+.heroOptions.free button{max-width:125px}
+.redraw{margin:4px auto;display:flex}
+@media(max-height:520px) and (orientation:landscape){.heroOptions.free{max-height:29svh}.draftSearch,.redraw{margin:0;padding:3px 8px}}
+.edition{position:absolute;top:45%;left:0;background:#152c3ce0;color:#f7ddb2;font-size:11px;padding:1px 5px;border-block:1px solid var(--hair)}
+.edition[data-pack="3"]{background:#8d3e17ed}.edition[data-pack="2"]{background:#533264ed}
+
 .muster{margin:auto;width:min(100%,940px);padding:clamp(15px,2.3vw,28px);background:linear-gradient(125deg,#17343cef,#081e28f7 72%);box-shadow:inset 0 0 40px #00111c66,0 22px 60px #0006}
 .muster.awaiting{max-width:570px}
 header,.lordLine,.subtitle,.commit,.waitState{display:flex;align-items:center;justify-content:center;gap:12px}

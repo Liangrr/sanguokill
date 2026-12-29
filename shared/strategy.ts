@@ -1,28 +1,41 @@
-import {card,kind,pack,slash} from './classic.ts'
+import {card,kind,pack,slash,slashTone} from './classic.ts'
 import type {Action,ClassicView,Choice} from './classic.ts'
+import {publicDamage} from './impact.ts'
 import {officers} from './book.ts'
 
-export type Difficulty='easy'|'normal'|'hard'
+export type Difficulty='easy'|'normal'|'hard'|'expert'
 const equipment=['防具','武器','进攻马','防御马']
 const element=(name:string)=>['火杀','雷杀','火攻','朱雀羽扇'].includes(name)
 
 // Decisions only use a seat's public table and its own legal choices.
 export function autoClassic(v:ClassicView,timeout=false,level:Difficulty='normal'):Action{
   const {me,opts,ps,stage}=v,p=ps[me]
-  const easy=level==='easy',hard=level==='hard'
+  const easy=level==='easy',expert=level==='expert',hard=level==='hard'||expert
   const find=(id:string)=>opts.find(o=>o.id===id)
   const alive=ps.map((_,i)=>i).filter(i=>!ps[i].dead)
   const has=(i:number,n:string)=>ps[i].gear.some(c=>card(c)===n)
   const hand=(n:string)=>v.hand.some(c=>card(c)===n)
   const skill=(name:string)=>[p.hero,p.second].some(h=>h!=null&&officers[h].skills.some(s=>s[0].startsWith(name)))
   const power=(i:number)=>ps[i].hp+ps[i].count*.4+ps[i].gear.length*.5
+  // A short memory of visible plays supplements the long-term damage record.
+  const signals=ps.map(t=>t.attitude*3)
+  if(expert)for(const e of v.events){
+    if(e.fxOnly||!ps[e.by])continue
+    const sign=['杀','雷杀','火杀','决斗','火攻','过河拆桥','顺手牵羊','兵粮寸断','乐不思蜀'].includes(e.name)?-1:
+      ['桃','青囊','仁德'].includes(e.name)?1:0
+    for(const i of e.targets)if(i!==e.by&&ps[i]){
+      if(ps[i].role==='主公')signals[e.by]+=2*sign
+      else if(ps[i].attitude)signals[e.by]+=Math.sign(ps[i].attitude)*sign
+    }
+  }
   // Positive values indicate enemies. Unknown identities stay unknown.
   function enemy(i:number){
     const t=ps[i]
     if(i===me)return -12
     if(v.nation||ps.length<=3)return t.role===p.role?-9:8
     const boss=t.role==='主公'
-    if(p.role==='反贼')return boss?10:t.attitude<0?-5:t.attitude>0?6:1
+    const support=expert?signals[i]:t.attitude
+    if(p.role==='反贼')return boss?10:support<0?-5:support>0?6:1
     if(p.role==='内奸'){
       if(alive.length===2)return 10
       if(boss)return -6
@@ -32,10 +45,12 @@ export function autoClassic(v:ClassicView,timeout=false,level:Difficulty='normal
     if(boss)return -11
     if(alive.length===2)return 10
     if(alive.filter(j=>j!==me&&ps[j].role!=='主公').every(j=>ps[j].attitude>0))return 1
-    return t.attitude<0?7:t.attitude>0?-4:2
+    return support<0?7:support>0?-4:2
   }
+  const reserve=(id:number)=>expert&&v.hand.includes(id)&&['闪','无懈可击','桃',...(p.hp<=1?['酒']:[])].includes(card(id))&&v.hand.filter(c=>card(c)===card(id)).length===1
   const value=(id:number)=>{
     const n=card(id)
+    if(reserve(id))return n==='桃'?15:11
     if(n==='桃')return 10
     if(hard&&skill('急救')&&pack[id].red)return 8
     if(n==='闪'||n==='无懈可击'||n==='无中生有')return 7
@@ -48,8 +63,24 @@ export function autoClassic(v:ClassicView,timeout=false,level:Difficulty='normal
   const attack=(i:number)=>enemy(i)+(enemy(i)>0?(weak(i)+Number(ps[i].hp===1)*3-ps[i].count*.12):0)
   const inDanger=(i:number)=>ps[i].hp<=1
   const linkedRisk=alive.reduce((r,i)=>r+(ps[i].linked?Math.sign(enemy(i))*(inDanger(i)?2:1):0),0)
-  const hitScore=(i:number,n:string,c?:number)=>{
-    if(!has(me,'青釭剑')&&n!=='火攻'){
+  const armor=(i:number)=>card(ps[i].gear.find(id=>kind(id)==='防具')??-1)
+  const piercing=v.piercing||has(me,'青釭剑')
+  const damageType=(n:string)=>n==='雷杀'?'thunder':element(n)?'fire':'normal'
+  // The chain carries the damage actually taken by the first target. Only the
+  // initial slash benefits from the attacker's weapon, wine or armor piercing.
+  const firstHit=(i:number,n:string,pierce=piercing)=>{
+    const attack=n!=='火攻'
+    const base=attack?1+Number(v.drunk)+Number(v.naked)+Number(!ps[i].count&&has(me,'古锭刀')):1
+    return publicDamage(base,damageType(n),attack&&pierce?'':armor(i),ps[i].marks)
+  }
+  const chainSafe=(i:number,n:string,amount=firstHit(i,n))=>!amount||!ps[i].linked||!alive.some(k=>
+    k!==i&&ps[k].linked&&enemy(k)<0&&publicDamage(amount,damageType(n),armor(k),ps[k].marks)>0)
+  const hitScore=(i:number,n:string,c?:number,pierce=piercing)=>{
+    if(expert){
+      const amount=firstHit(i,n,pierce)
+      if(!amount||element(n)&&!chainSafe(i,n,amount))return -50
+    }
+    if(!pierce&&n!=='火攻'){
       if(has(i,'藤甲')&&!element(n))return -50
       if(has(i,'仁王盾')&&c!=null&&!pack[c].red)return -50
     }
@@ -59,14 +90,55 @@ export function autoClassic(v:ClassicView,timeout=false,level:Difficulty='normal
     const name=o.label, base=name.split(' · ')[0], costs=[...o.ids].sort((a,b)=>value(a)-value(b))
     const ids=costs.slice(0,o.min), ranked=[...o.targets].sort((a,b)=>attack(b)-attack(a))
     let targets=ranked.slice(0,o.lo)
-    const done=(weight:number):[number,Action]=>[weight,{id:o.id,ids,targets}]
+    const done=(weight:number):[number,Action]=>[expert&&ids.some(reserve)&&!['青囊','龙魂桃'].includes(o.id)&&!targets.some(i=>enemy(i)>0&&inDanger(i))?-1:weight,{id:o.id,ids,targets}]
     if(o.id==='end')return done(0)
     if(o.fixed!=null&&equipment.includes(kind(o.fixed))){
       const current=p.gear.find(i=>kind(i)===kind(o.fixed!))
       if(current!=null)return done((name==='诸葛连弩'&&v.hand.some(i=>slash(card(i))))||(card(current)==='白银狮子'&&weak(me))?12:-1)
       return done(12)
     }
-    if(name==='桃')return done(18)
+    if(['强袭','伪溃'].includes(name)&&p.hp<=1)return done(-1)
+    if(['良助','大雾','怀橘','好施'].includes(name)){
+      const friends=ranked.filter(i=>enemy(i)<0).sort((a,b)=>ps[a].hp-ps[b].hp)
+      if(!friends.length)return done(-1)
+      targets=friends.slice(0,1)
+      return done(12)
+    }
+    if(['业炎','三恇'].includes(name)){
+      targets=ranked.filter(i=>enemy(i)>0&&(!expert||name!=='业炎'||hitScore(i,'火攻')>0)).slice(0,o.hi)
+      if(expert&&name==='业炎'&&targets.length===1&&alive.length>2&&!inDanger(targets[0])&&!has(targets[0],'藤甲'))return done(-1)
+      return done(targets.length?9:-1)
+    }
+    if(name==='神愤'||name==='绽火'){
+      const victims=alive.filter(i=>i!==me&&(name==='神愤'||ps[i].linked))
+      if(expert&&victims.some(i=>enemy(i)<0&&(inDanger(i)||name==='绽火'||ps[i].role==='主公')||name==='绽火'&&!chainSafe(i,'火攻')))return done(-1)
+      return done(victims.reduce((s,i)=>s+Math.sign(enemy(i)),0)>0?9:-1)
+    }
+    if(name==='无前'){
+      const useful=opts.some(x=>slash(x.label)&&x.targets.some(i=>enemy(i)>0&&
+        (!expert||hitScore(i,x.label,x.fixed,true)>0&&(inDanger(i)||ps[i].count>0||!piercing&&armor(i)))))
+      return done(useful?15:-1)
+    }
+    if(expert&&name==='放逐'){
+      const target=ranked.find(i=>enemy(i)<0&&ps[i].flipped)??ranked.find(i=>enemy(i)>0&&!ps[i].flipped)
+      if(target==null)return done(-1)
+      targets=[target];return done(8)
+    }
+    if(expert&&name==='强袭'){
+      const target=ranked.find(i=>enemy(i)>0&&publicDamage(1,'normal',armor(i),ps[i].marks)>0)
+      if(target==null)return done(-1)
+      targets=[target];return done(8)
+    }
+    if(expert&&name==='狂风'){
+      const victim=ranked.find(i=>enemy(i)>0&&chainSafe(i,'火攻')&&opts.some(x=>['火攻','火杀','龙怒','业炎'].includes(x.label)&&x.targets.includes(i)))
+      if(victim==null)return done(-1)
+      targets=[victim];return done(16)
+    }
+    if(expert&&name==='龙怒'){targets=ranked.filter(i=>enemy(i)>0&&hitScore(i,'火杀')>0).slice(0,o.lo);return done(targets.length===o.lo?9:-1)}
+    if(['威震','攻心','离魂','挑衅','放逐','魄袭','狂风','驱虎','摧克','伪溃','急袭','龙怒','义勇','奇制','强袭'].includes(name)){
+      return done(enemy(targets[0])>0?8:-1)
+    }
+    if(name==='桃'||o.id==='龙魂桃')return done(18)
     if(name==='无中生有')return done(17)
     if(name==='五谷丰登')return done(4)
     if(name==='桃园结义'){
@@ -111,7 +183,7 @@ export function autoClassic(v:ClassicView,timeout=false,level:Difficulty='normal
       ids.splice(0,ids.length,...costs.slice(0,cnt))
       return done(weak(me)?9:2)
     }
-    if(name==='铁索连环'){
+    if(name==='铁索连环'||name==='连环'){
       if(easy)return done(-1)
       const safe=ranked.filter(i=>ps[i].linked&&enemy(i)<0)
       const link=ranked.filter(i=>!ps[i].linked&&enemy(i)>0)
@@ -130,14 +202,13 @@ export function autoClassic(v:ClassicView,timeout=false,level:Difficulty='normal
       return done(best>0?6:-1)
     }
     if(name==='激将'&&easy)return done(-1)
-    if(slash(name)||['朱雀羽扇','武圣','龙胆','丈八蛇矛','激将','火攻'].includes(base)){
-      const cost=o.fixed??ids[0]
-      const score=(i:number)=>hitScore(i,name,cost)
+    if(slash(name)||o.id==='龙魂火杀'||['武神','朱雀羽扇','武圣','龙胆','丈八蛇矛','激将','火攻'].includes(base)){
+      const cost=o.id==='丈八蛇矛'&&slashTone(ids)!=='black'?undefined:o.fixed??ids[0]
+      const score=(i:number)=>hitScore(i,o.id==='龙魂火杀'?'火杀':name,cost)
       targets=ranked.filter(i=>enemy(i)>0&&score(i)>0).sort((a,b)=>score(b)-score(a)).slice(0,o.hi)
       if(!targets.length||name==='火攻'&&v.hand.length<2)return done(-1)
       return done(6+Number(element(name))*2+Number(hard&&inDanger(targets[0]))-(name==='激将'?2:0))
     }
-    if(o.lo&&targets.some(i=>enemy(i)<0))return done(-1)
     if(['顺手牵羊','过河拆桥','奇袭'].includes(name)){
       const wanted=ranked.filter(i=>enemy(i)>0&&ps[i].count+ps[i].gear.length)
       if(!wanted.length&&!easy){
@@ -149,6 +220,7 @@ export function autoClassic(v:ClassicView,timeout=false,level:Difficulty='normal
       targets=[guarded??wanted[0]]
       return done(guarded!=null?15:8)
     }
+    if(o.lo&&targets.some(i=>enemy(i)<0))return done(-1)
     return done(5)
   }
   if(stage==='play'){
@@ -159,6 +231,8 @@ export function autoClassic(v:ClassicView,timeout=false,level:Difficulty='normal
   const pass=find('pass')??o
   const target=v.focus
   if(timeout)o=pass
+  else if(stage==='music')o=p.hp<=1||weak(me)&&!alive.some(i=>ps[i].hp===1&&enemy(i)>0)?find('up')!:alive.some(i=>ps[i].hp===1&&enemy(i)<0)?pass:find('down')!
+  else if(stage==='returnHearts'&&!p.flipped&&alive.filter(i=>i!==me&&ps[i].count>0).length<2)o=pass
   else if(stage==='wangzun'&&enemy(target)<0)o=pass
   else if(stage==='yaowu')o=find('heal')??find('draw')!
   else if(stage==='result'){
@@ -177,7 +251,8 @@ export function autoClassic(v:ClassicView,timeout=false,level:Difficulty='normal
   else if(find('counter')&&v.window){
     const j=v.window,good=['无中生有','五谷丰登','桃园结义'].includes(j.name)||j.name==='铁索连环'&&ps[j.target].linked
     const want=enemy(j.target)<0?good:!good
-    if(want!==j.negated||hard&&enemy(j.target)===2&&!inDanger(j.target)&&!j.negated)o=pass
+    const conserve=expert&&!j.negated&&['五谷丰登','铁索连环','桃园结义'].includes(j.name)&&!inDanger(j.target)&&!ps[j.target].linked&&v.hand.filter(c=>card(c)==='无懈可击').length<=1
+    if(conserve||want!==j.negated||hard&&enemy(j.target)===2&&!inDanger(j.target)&&!j.negated)o=pass
   }else if(find('armor'))o=find('armor')!
   else if(stage==='help'&&p.role==='反贼')o=pass
   else if(stage==='take'){

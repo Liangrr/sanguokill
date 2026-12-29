@@ -16,6 +16,9 @@ const pos=computed(()=>portraitStyle(p.u.hero))
     <span class="surname" :data-team="h.team"><i>{{h.team}}</i><b>{{h.name}}</b></span>
     <span class="hpJade" :aria-label="u.hp+' / '+u.max+' 体力'"><i v-for="x in u.max" :key="x" :class="{charged:x<=u.hp}"/></span>
     <span class="roleMedallion" :class="{assumed:!u.role&&mark}" :data-role="role">{{role[0]}}</span>
+    <span v-if="u.flipped||Object.keys(u.marks??{}).length" class="heroMarks">
+      <i v-if="u.flipped">翻面</i><i v-for="(value,key) of u.marks" :key="key">{{key}}{{['大雾','狂风'].includes(key)?'':value}}</i>
+    </span>
     <span v-if="u.linked" class="iron"><Link2/></span>
     <span v-if="u.delay.length" class="late"><i v-for="c in u.delay" :key="c"><Hourglass/>{{delayed(u,c)[0]}}</i></span>
     <span v-if="u.gear.length||u.second!=null" class="fitted">

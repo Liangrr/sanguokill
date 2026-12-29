@@ -23,6 +23,7 @@ td,th{padding:11px 10px;border-top:1px solid #304048}th{color:#a1b9c4;font-weigh
 .empty{text-align:center;color:#94adb9;padding:20px 0 8px}#note,#path{overflow-wrap:anywhere}#note{color:#f2cc83}#pager{margin-top:10px;justify-content:flex-end}
 .footer{font-size:13px;line-height:2}#net{margin-top:6px}#state.bad{color:#ffa88f}
 @media(max-width:720px){.stats{grid-template-columns:1fr 1fr}section,article{padding:14px}main{margin-top:16px}nav{gap:7px}input{width:55vw}}
+#choices{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:9px;max-height:210px;overflow:auto;margin:15px 0}#choices input{width:auto;accent-color:#dbbd77}#choices label{padding:6px;background:#1c3039;border-radius:4px}#roomTable button{color:#ffc4a0;padding:3px 8px}
 </style>
 </head>
 <body>
@@ -39,6 +40,15 @@ td,th{padding:11px 10px;border-top:1px solid #304048}th{color:#a1b9c4;font-weigh
 <article><span>已完成对局</span><b id="completed">—</b></article>
 </div>
 <section><div class="row"><h2>房间</h2><small id="state"></small></div><div id="roomTable" class="scroll"></div></section>
+<section><details><summary>新房禁将 · 仅单将联机房</summary>
+<p>已开房间沿用建房时的名单。禁将过多会使部分人数或系列无法开局。</p>
+<div id="choices"></div><button id="savePolicy">保存禁将</button> <button id="undo">重新载入</button> <span id="policyStatus"></span></details></section>
+<section><div class="row"><h2>武将表现</h2><span id="duration"></span></div>
+<p>统计正常完赛席位，含人机、随机分配和国战双将组合。出场占比按所有席位计算。技能触发率按有公开技能发动记录的出场次数计算，旧版未记录的场次不参与。少于 10 场单列在后。</p>
+<div style="max-height:360px" id="strength" class="scroll"></div></section>
+<section><div class="row"><h2>异常与待复查对局</h2><input id="roomFilter" placeholder="按房间号筛选" inputmode="numeric" maxlength="6"></div>
+<p>最近 100 场中止、和局或超过 60 分钟的对局，以及当前有真人离线的房间。供排查参考。</p>
+<div id="anomalies" class="scroll" style="max-height:280px"></div></section>
 <section>
 <div class="row"><h2>联机玩家</h2><input id="search" type="search" aria-label="搜索玩家" placeholder="昵称或玩家编号" maxlength="40"></div>
 <div class="scroll" id="playerTable"></div>
@@ -60,7 +70,7 @@ function table(id,columns,rows,empty){
   const tr=document.createElement('tr')
   for(const x of row){
    const cell=document.createElement(i?'td':'th')
-   cell.textContent=String(x);tr.append(cell)
+   if(x instanceof Node)cell.append(x);else cell.textContent=String(x);tr.append(cell)
   }
   grid.append(tr)
  }
@@ -68,6 +78,45 @@ function table(id,columns,rows,empty){
 }
 let page=0,timer,serial=0
 const headers={'x-sgs-admin':'1'}
+let policy=null,alerts=[]
+async function post(route,args){
+ const res=await fetch('/manage/'+route+'?'+new URLSearchParams(args),{headers,method:'POST'})
+ const d=await res.json()
+ if(!res.ok)throw Error(d.error||'服务拒绝了操作')
+}
+function closeButton(r){
+ const b=document.createElement('button');b.textContent='解散'
+ b.onclick=async()=>{
+   if(!confirm('解散房间 '+r.code+'？所有人将退出，未完成的牌局将记为中止。'))return
+   b.disabled=true
+   try{await post('close',{code:r.code,key:r.key,updated:r.updated,match:r.match||''});refresh()}catch(e){alert(e.message);b.disabled=false}
+ }
+ return b
+}
+function drawAlerts(){
+ table('anomalies',['房间','时间','模式','复查原因'],alerts.filter(a=>a[0].includes($('roomFilter').value.trim())),'没有匹配的记录')
+}
+$('roomFilter').oninput=drawAlerts
+function policyControls(data){
+ if(policy!==null)return
+ policy=data.bans.join(',')
+ $('choices').replaceChildren()
+ for(const hero of data.heroes){
+   const item=document.createElement('label'),box=document.createElement('input')
+   box.type='checkbox';box.value=hero.id;box.checked=data.bans.includes(hero.id)
+   item.append(box,hero.name);$('choices').append(item)
+ }
+}
+$('undo').onclick=()=>{policy=null;refresh()}
+$('savePolicy').onclick=async()=>{
+ if(policy===null)return
+ const ids=[...$('choices').querySelectorAll('input:checked')].map(b=>b.value).join(',')
+ $('savePolicy').disabled=true
+ try{await post('bans',{ids,before:policy});policy=ids;$('policyStatus').textContent='已保存，新房生效'}
+ catch(e){$('policyStatus').textContent=e.message}
+ finally{$('savePolicy').disabled=false}
+}
+const pct=(a,b)=>b?(a*100/b).toFixed(1)+'%':'—'
 async function refresh(){
  const id=++serial
  try{
@@ -82,7 +131,15 @@ async function refresh(){
   $('rooms').textContent=data.rooms.length
   $('completed').textContent=data.counts.completed
   $('path').textContent='SQLite · '+data.path+'　 服务启动于 '+fmt(data.startup)+'　 自动备份 · '+data.autoStatus
-  table('roomTable',['房间号','阶段','在线真人','真人席位','总席位','最近更新'],data.rooms.map(r=>[r.code,statuses[r.phase],r.online,r.humans,r.size,fmt(r.updated)]),'当前没有房间')
+  table('roomTable',['房间号','阶段','在线真人','真人席位','总席位','观战','最近更新','操作'],data.rooms.map(r=>[r.code+(r.locked?' · 口令':''),r.paused?'离线暂停':statuses[r.phase],r.online,r.humans,r.size,r.watchers,fmt(r.updated),closeButton(r)]),'当前没有房间')
+  policyControls(data)
+  const sec=data.duration.seconds
+  $('duration').textContent='平均局时 '+(sec==null?'—':Math.floor(sec/60)+' 分 '+sec%60+' 秒')
+  const total=data.strength.reduce((s,h)=>s+h.games,0)
+  table('strength',['武将','场次','胜场','胜率','出场占比','技能触发率','可统计场次'],data.strength.map(h=>[h.hero,h.games,h.wins,pct(h.wins,h.games),pct(h.games,total),pct(h.triggered,h.tracked),h.tracked]),'暂无完赛数据')
+  alerts=[...data.rooms.filter(r=>r.humans>r.online).map(r=>[r.code,fmt(r.updated),statuses[r.phase],'真人离线 '+(r.humans-r.online)+' 席']),
+    ...data.anomalies.map(g=>[g.room_code,fmt(g.started),g.mode,g.status==='aborted'?'中止':g.winner==='和局'?'和局':'超过 60 分钟'])]
+  drawAlerts()
   table('playerTable',['昵称','玩家编号','完赛','胜','负','平','提前离开','首次入席','最近入席'],data.users.map(u=>[u.name,u.id,u.games,u.wins,u.games-u.wins-u.draws,u.draws,u.departures,fmt(u.created),fmt(u.last_seen)]),'没有匹配的玩家')
   table('gameTable',['开始时间','房间号','模式','人数','状态','获胜方','结束时间'],data.games.map(g=>[fmt(g.started),g.room_code,g.mode,g.size,statuses[g.status],g.winner||'—',g.ended?fmt(g.ended):'—']),'还没有联机对局')
   $('prev').disabled=page===0;$('next').disabled=(page+1)*25>=data.total

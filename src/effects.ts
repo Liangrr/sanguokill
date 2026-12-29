@@ -1,20 +1,20 @@
-import {catalog,heroes} from '../shared/book'
+import {catalog,officers as heroes} from '../shared/book'
 import type {TableEvent} from '../shared/classic'
 import type {Box} from './table-layout'
 
 const groups={
-  cut:'杀 追击 武圣 龙胆 铁骑 贯石斧 激将',
-  storm:'雷杀 闪电 鬼才',
-  blaze:'火杀 火攻 朱雀羽扇 刚烈',
+  cut:'杀 武神 冲阵 往烈 烈弓 破军 义绝 无前 追击 武圣 龙胆 铁骑 贯石斧 激将',
+  storm:'雷杀 雷击 鬼道 龙魂 闪电 鬼才',
+  blaze:'火杀 业炎 绽火 狂风 龙怒 火攻 朱雀羽扇 刚烈',
   volley:'万箭齐发 麒麟弓 诸葛连弩',
-  shock:'南蛮入侵 咆哮 苦肉 裸衣 耀武',
+  shock:'南蛮入侵 神愤 威震 强袭 摧克 义勇 伪溃 咆哮 苦肉 裸衣 耀武',
   clash:'决斗 借刀杀人 离间 雌雄双股剑 无双',
-  block:'无懈可击 护驾 谦逊 空城 八卦阵 仁王盾 藤甲 白银狮子 克己',
+  block:'无懈可击 大雾 怀橘 天香 护驾 谦逊 空城 八卦阵 仁王盾 藤甲 白银狮子 克己',
   dodge:'闪 倾国 流离',
-  heal:'桃 桃园回复 桃园结义 救援 仁德 青囊 结姻 急救',
-  bind:'铁索连环 同疾',
-  gain:'无中生有 五谷丰登 取牌 反馈 顺手牵羊 突袭 遗计 奸雄 天妒 集智 制衡 重铸 英姿 连营 枭姬 闭月 聚众',
-  break:'过河拆桥 奇袭 寒冰剑',
+  heal:'桃 涅槃 良助 狂骨 返乡 琴音 怀柔 桃园回复 桃园结义 救援 仁德 青囊 结姻 急救',
+  bind:'铁索连环 连环 结营 同疾',
+  gain:'无中生有 归心 涉猎 好施 劫营 夺锐 绝境 五谷丰登 取牌 反馈 顺手牵羊 突袭 遗计 奸雄 天妒 集智 制衡 重铸 英姿 连营 枭姬 闭月 聚众',
+  break:'过河拆桥 三恇 离魂 魄袭 挑衅 攻心 奇袭 寒冰剑',
   seal:'乐不思蜀 兵粮寸断 国色 反间 妄尊',
   spirit:'酒 洛神 观星 奇才 马术'
 }

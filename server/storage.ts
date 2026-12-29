@@ -6,7 +6,7 @@ import type {Room} from '../shared/room.ts'
 import {officers as heroes} from '../shared/book.ts'
 
 export type RecordRoom={
-  r:Room,keys:string[],updated:number,hashed?:boolean,
+  password?:{salt:string,hash:string},r:Room,keys:string[],updated:number,hashed?:boolean,
   players?:(string|null)[],gameId?:string
 }
 type Registration={seat:number,digest:string,name:string,avatar:number}
@@ -21,6 +21,7 @@ function schema(db:DatabaseSync){
   db.exec(`
     PRAGMA foreign_keys=ON;
     PRAGMA busy_timeout=3000;
+    CREATE TABLE IF NOT EXISTS config(name TEXT PRIMARY KEY,value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS rooms(code TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS players(
       id TEXT PRIMARY KEY, device_hash TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
@@ -34,6 +35,11 @@ function schema(db:DatabaseSync){
       role TEXT NOT NULL, result TEXT NOT NULL,
       PRIMARY KEY(game_id,seat), UNIQUE(game_id,player_id));
     CREATE TABLE IF NOT EXISTS reports(game_id TEXT PRIMARY KEY REFERENCES games(id),payload TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS game_pauses(
+      game_id TEXT PRIMARY KEY REFERENCES games(id),duration INTEGER NOT NULL,since INTEGER);
+    CREATE TABLE IF NOT EXISTS skill_activity(
+      game_id TEXT NOT NULL REFERENCES games(id),seat INTEGER NOT NULL,triggered INTEGER NOT NULL,
+      PRIMARY KEY(game_id,seat));
     CREATE INDEX IF NOT EXISTS history_by_player ON game_players(player_id,game_id);
     CREATE INDEX IF NOT EXISTS games_by_time ON games(started DESC);
     CREATE INDEX IF NOT EXISTS active_players ON players(last_seen DESC);
@@ -111,15 +117,21 @@ export function openStore(path:string){
         initSeat.run(rec.gameId!,i,rec.players?.[i]??null,r.people[i].name,name,u.role)
       })
     }
+    if(r.paused||r.pausedMs!=null){
+      db.prepare(`INSERT INTO game_pauses VALUES(?,?,?)
+        ON CONFLICT(game_id) DO UPDATE SET duration=excluded.duration,since=excluded.since
+        WHERE duration!=excluded.duration OR since IS NOT excluded.since`).run(rec.gameId,r.pausedMs??0,r.paused?.since??null)
+    }
     if(r.phase==='classic'){
       r.people.forEach((u,i)=>{if(u.bot&&rec.players?.[i])result.run('left',rec.gameId!,i)})
     }
     if(d.winner&&finished.run(updated,d.winner,rec.gameId).changes){
       // Archive only public information. Never send seeds, action streams or private card IDs.
-      const report={lines:d.log,remaining:d.deck.length,discarded:d.bin.length,winner:d.winner,
+      const report={lines:d.log,frames:d.frames,remaining:d.deck.length,discarded:d.bin.length,winner:d.winner,
         rows:d.ps.map(u=>({hero:heroes[u.hero].name+(u.second!=null?' · '+heroes[u.second].name:''),role:u.role,damage:u.score?.damage??0,kills:u.score?.kills??0,healing:u.score?.healing??0}))}
       db.prepare('INSERT INTO reports VALUES (?,?)').run(rec.gameId,JSON.stringify(report))
       d.ps.forEach(({role},i)=>{
+        if(d.rules)db.prepare('INSERT INTO skill_activity VALUES (?,?,?)').run(rec.gameId!,i,Number(!!d.triggered?.includes(i)))
         const won=d.winner==='主公与忠臣'?['主公','忠臣'].includes(role):d.winner===role+(d.nation?'势力':'')
         result.run(d.winner==='和局'?'draw':won?'win':'loss',rec.gameId!,i)
       })
@@ -165,7 +177,9 @@ export function openStore(path:string){
       ), positions AS (
         SELECT row_number() OVER(ORDER BY wins DESC, games ASC, player_id) place, player_id=? mine, games,wins FROM totals
       ) SELECT * FROM positions WHERE place<=10 OR mine ORDER BY place`).all(user.id)
-    return {...user,...results,history,heroes,ranking}
+    const roles=db.prepare(`SELECT role,count(*) games,sum(result='win') wins FROM game_players
+      WHERE player_id=? AND result IN ('win','loss','draw') GROUP BY role ORDER BY games DESC,role`).all(user.id)
+    return {...user,...results,history,heroes,roles,ranking}
   }
   function report(key:string,id:string){
     const row=db.prepare(`SELECT r.payload FROM reports r JOIN game_players g ON r.game_id=g.game_id
@@ -180,9 +194,21 @@ export function openStore(path:string){
       ' FROM players p LEFT JOIN game_players s ON p.id=s.player_id'+filter+' GROUP BY p.id ORDER BY p.last_seen DESC LIMIT 25 OFFSET ?').all(query,query,page*25)
     const games=db.prepare('SELECT id,room_code,mode,size,started,ended,status,winner FROM games ORDER BY started DESC LIMIT 30').all()
     const counts=db.prepare("SELECT (SELECT count(*) FROM players) users,(SELECT count(*) FROM games WHERE status='finished') completed").get()
-    return {total,users,games,counts}
+    const duration=db.prepare("SELECT round(avg(max(0,ended-started-coalesce(duration,0)))/1000) seconds FROM games LEFT JOIN game_pauses ON id=game_id WHERE status='finished'").get()
+    const strength=db.prepare(`SELECT p.hero,count(*) games,sum(p.result='win') wins,
+        count(a.triggered) tracked, coalesce(sum(a.triggered),0) triggered
+      FROM game_players p LEFT JOIN skill_activity a ON a.game_id=p.game_id AND a.seat=p.seat
+      WHERE p.result IN ('win','loss','draw') GROUP BY p.hero
+      ORDER BY (count(*)>=10) DESC,avg(p.result='win') DESC,games DESC,p.hero`).all()
+    const anomalies=db.prepare(`SELECT room_code,started,mode,status,winner,ended FROM games LEFT JOIN game_pauses ON id=game_id
+      WHERE status='aborted' OR winner='和局' OR coalesce(ended,since,?)-started-coalesce(duration,0)>3600000
+      ORDER BY started DESC LIMIT 100`).all(Date.now())
+    return {total,users,games,counts,duration,strength,anomalies}
   }
-  return {rooms,save,remove,player,profile,summary,report,
+  const policy=db.prepare("SELECT value FROM config WHERE name='bans'").get() as {value:string}|undefined
+  return {bans:JSON.parse(policy?.value??'[]') as number[],
+    setBans(ids:number[]){db.prepare("INSERT OR REPLACE INTO config VALUES('bans',?)").run(JSON.stringify(ids))},
+    rooms,save,remove,player,profile,summary,report,
     seen(id:string){db.prepare('UPDATE players SET last_seen=? WHERE id=?').run(Date.now(),id)},
     health(){return (db.prepare('SELECT count(*) n FROM rooms').get() as {n:number}).n},
     backup(){return backupDb(db,path)},close(){db.close()}}

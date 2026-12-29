@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import {preferencesStore} from './browserStorage'
+import {forecast as damageHint,targetReason,skillState} from './combatInfo'
+import SkillBanner from './SkillBanner.vue'
 import LiveBackground from './LiveBackground.vue'
 import {motionAction,moving,toggleMotion} from './backgroundMotion'
 import {computed,ref,watch,onUnmounted} from 'vue'
@@ -107,7 +110,7 @@ const shortTip=computed(()=>tip.value)
 const cardWidth=computed(()=>{
  const l=layout.value,span=w.value-l.handLeft-l.handRight
  const max=l.handH*.74
- return Math.max(Math.min(l.upright?45:57,max),Math.min(max,(span-6)/Math.max(1,cards.value.length)-3))
+ return Math.max(Math.min(l.upright?(pieces.value?52:45):57,max),Math.min(max,(span-6)/Math.max(1,cards.value.length)-3))
 })
 function holdChoice(o:Choice){pick(selected.value===o.id&&play.value?undefined:o)}
 
@@ -150,25 +153,17 @@ function eligible(i:number){
 }
 function aim(i:number){
   const o=selectedOpt.value
+  if(o?.lo&&!eligible(i)){toast(targetReason(p.v,o,i,ids.value,ts.value));return}
   if(!o||!eligible(i)){inspect.value=i;return}
   if(o.links&&ts.value[0]===i){ts.value=[];return}
-  if(o.links&&ts.value.length===2)ts.value.splice(1)
+  if(o.links&&ts.value.length===2){
+    const previous=ts.value.pop()
+    if(previous===i)return
+  }
   if(o.hi===1)ts.value=ts.value[0]===i&&o.targets.length>1?[]:[i]
   else toggle(ts.value,i,o.hi)
 }
-function forecast(i:number,n:string,c?:number){
-  const t=p.v.ps[i],wears=(name:string)=>t.gear.some(id=>card(id)===name)
-  const attack=n!=='火攻',pierce=attack&&my.value.gear.some(id=>card(id)==='青釭剑'&&id!==ids.value[0])
-  const fire=n==='火攻'||n==='火杀',element=fire||n==='雷杀'
-  let amount=attack?1+Number(p.v.drunk)+Number(p.v.naked)+Number(!t.count&&my.value.gear.some(id=>card(id)==='古锭刀'&&id!==ids.value[0])):1
-  if(!pierce){
-    if(attack&&wears('藤甲')&&!element)return who(i)+' · 藤甲抵挡'
-    if(attack&&wears('仁王盾')&&c!=null&&!pack[c].red)return who(i)+' · 仁王盾抵挡'
-    if(fire&&wears('藤甲'))amount++
-    if(wears('白银狮子'))amount=1
-  }
-  return who(i)+' · 预计 '+amount+' 点'+(fire?'火焰':element?'雷电':'伤害')+(element&&t.linked?' · 传导':'')
-}
+function forecast(i:number,n:string,c?:number){return damageHint(p.v,i,n,ids.value,c)}
 const tip=computed(()=>{
   const v=p.v,o=selectedOpt.value
   if(!myTurn.value)return my.value.dead?'你已阵亡，可继续观战。':'等待 '+who(v.actor)+(v.turn===v.actor?' 行动':' 响应')
@@ -178,15 +173,21 @@ const tip=computed(()=>{
   }
   if(o?.links)return !ts.value.length?'借刀杀人 · 先选有武器的角色':ts.value.length===1?'再选 '+who(ts.value[0])+' 能攻击的目标':'令 '+who(ts.value[0])+' 对 '+who(ts.value[1])+' 使用杀，否则交出武器'
   const forced=o&&v.forcedTarget!=null&&o.targets.includes(v.forcedTarget)&&
-    (slash(o.label)||['武圣','龙胆','激将','朱雀羽扇','丈八蛇矛'].includes(o.label.split(' · ')[0]))
+    (slash(o.label)||['武圣','龙胆','激将','朱雀羽扇','丈八蛇矛','龙怒','伪溃','武神','龙魂'].includes(o.label.split(' · ')[0]))
   if(forced&&(!ts.value.length||o.id==='激将'))return '同疾 · 此杀只能指定 '+who(v.forcedTarget!)
   if(o&&ts.value.length){
     const n=o.label.split(' · ')[0]
-    if(slash(n)||['武圣','龙胆','朱雀羽扇','丈八蛇矛'].includes(n)){
-      const name=n==='朱雀羽扇'?'火杀':slash(n)?n:'杀'
-      return (forced?'同疾 · ':'')+ts.value.map(i=>forecast(i,name,o.fixed??(o.max===1?ids.value[0]:undefined))).join('，')+'（命中时）'
+    if(slash(n)||['武圣','武神','龙胆','朱雀羽扇','丈八蛇矛','龙怒','龙魂'].includes(n)){
+      const name=['朱雀羽扇','龙怒','龙魂'].includes(n)?'火杀':slash(n)?n:'杀'
+      if(ids.value.length<o.min)return n+' · 请再选 '+(o.min-ids.value.length)+' 张牌，再预估伤害'
+      const cap=Math.min(o.hi,o.targets.length)
+      const prefix=forced?'同疾 · ':cap>1?'目标 '+ts.value.length+'/'+cap+' · ':''
+      const colorCard=o.id==='龙怒'?-1:o.fixed??(o.max===1?ids.value[0]:undefined)
+      return prefix+ts.value.map(i=>forecast(i,name,colorCard)).join('，')+'（命中时）'
     }
   }
+  if(o&&o.hi>1&&!ts.value.length&&o.targets.length>1&&(slash(o.label)||['龙胆','武圣','武神','丈八蛇矛','龙魂'].includes(o.label.split(' · ')[0])))
+    return o.label+' · 可指定 1 至 '+Math.min(o.hi,o.targets.length)+' 名目标'
   if(o&&o.fixed==null){
     if(o.id==='重铸')return '重铸 · 弃置一张铁索连环，摸一张牌，不指定目标'
     const detail=playerSkills.value.find(([name])=>name.split('（')[0]===o.label.split(' · ')[0])?.[1]??catalog[o.label]?.text
@@ -217,6 +218,16 @@ const submitTitle=computed(()=>{
   if(o.fixed!=null)return '打出'+o.label
   return o.label+(o.max>1?' · '+ids.value.length:'')
 })
+const savedCounter=preferencesStore.getItem('counterMode')
+const counterMode=ref(savedCounter==='skip'||savedCounter==='self'?savedCounter:'ask')
+watch(counterMode,m=>preferencesStore.setItem('counterMode',m))
+watch([()=>p.s.key,counterMode,locked],(_,__,cleanup)=>{
+  if(locked.value||p.v.stage!=='trick'||!skipRound.value)return
+  const shouldPass=counterMode.value==='skip'||counterMode.value==='self'&&p.v.window?.target!==p.v.me
+  if(!shouldPass)return
+  const timer=window.setTimeout(()=>respond('pass'),280)
+  cleanup(()=>clearTimeout(timer))
+},{immediate:true})
 function respond(id:string){
   if(locked.value||!p.v.opts.some(o=>o.id===id))return
   clearResult()
@@ -231,6 +242,7 @@ function send(skip=false){
 </script>
 <template>
 <main ref="board" class="classicBoard" :class="{upright:layout.upright,bigTable:pieces,fast,awaiting:!!windowState,choosing:!!selectedOpt?.lo}" :style="vars">
+  <SkillBanner :v="v" :fast="fast"/>
   <div class="warTable" aria-hidden="true">
     <LiveBackground v-if="moving" night :quiet="fast || menu || !!modal || !!windowState || !!v.taking"/>
   </div>
@@ -270,7 +282,8 @@ function send(skip=false){
   <TakeCard v-if="v.taking" :key="s.key" :take="v.taking" :v="v" :locked="locked" :timed="!!s.deadline" :seconds="seconds" @submit="respond"/>
   <Harvest v-else-if="v.harvest&&!v.winner" :v="v" :pool="v.harvest" :size="[w,h]" :progress="progress" :seconds="seconds" :locked="locked" :timed="!!s.deadline" :bot="s.people[v.actor].bot" :selected="ids[0]" @select="selectCard" @take="send()"/>
   <div v-else-if="!v.winner" class="playSpace">
-    <div v-if="v.rescue!=null" class="distress" role="status">{{who(v.rescue)}} 濒死　还需 {{1-v.ps[v.rescue].hp}} 点回复 · 等待{{who(v.actor)}}救援</div>
+    <div v-if="v.inspected" class="inspected"><b>攻心 · {{who(v.focus)}}的手牌</b><span v-for="id of v.inspected" :key="id" :class="{heart:pack[id].suit==='♥'}">{{face(id)}} {{card(id)}}</span></div>
+    <div v-else-if="v.rescue!=null" class="distress" role="status">{{who(v.rescue)}} 濒死　还需 {{1-v.ps[v.rescue].hp}} 点回复 · 等待{{who(v.actor)}}救援</div>
     <div v-else-if="windowState" class="midVeil" :class="{judged:!pending}" :key="windowState.kind+'-'+windowState.name+'-'+windowState.target" @click="!pending&&clearResult()">
       <h2>{{windowState.name}}</h2>
       <div class="contest">
@@ -314,12 +327,12 @@ function send(skip=false){
   </div>
   <section class="commandZone" v-if="!v.winner">
     <div class="selfRow">
-      <div class="effects" v-if="inactive.length"><button v-for="[sk] in inactive" :key="sk" @click="inspect=v.me">{{sk.split('（')[0]}}</button></div>
+      <div class="effects" v-if="inactive.length"><button v-for="[sk] in inactive" :key="sk" @click="inspect=v.me">{{sk.split('（')[0]}}<small v-if="skillState(v,v.me,sk.split('（')[0])">{{skillState(v,v.me,sk.split('（')[0])}}</small></button></div>
       <div class="verbs" v-if="specials.length&&play">
         <button v-for="o in specials" :key="o.id" :class="{chosen:selected===o.id}" @click="holdChoice(o)">{{o.label}}</button>
       </div>
       <div class="myName">{{s.people[v.me].name}}</div>
-      <div class="handLimit">{{my.count}}<small> / {{v.handLimit??Math.max(0,my.hp)}}</small><span v-if="my.linked"> 连</span><span v-if="v.drunk&&v.turn===v.me"> 酒</span></div>
+      <div class="handLimit"><span v-if="counterMode!=='ask'" class="prefTag">{{counterMode==='self'?'无懈仅自己':'跳过无懈'}} </span>{{my.count}}<small> / {{v.handLimit??Math.max(0,my.hp)}}</small><span v-if="my.linked"> 连</span><span v-if="v.drunk&&v.turn===v.me"> 酒</span></div>
     </div>
     <div ref="handEl" class="classicHand" :style="{'--faceW':cardWidth+'px'}">
       <button v-for="c in cards" :key="c" class="playCard" :class="{raised:ids.includes(c)||selectedOpt?.fixed===c,lit:selectedOpt?.ids.includes(c),otherZone:altCards.includes(c),muted:!cardOption(c)&&!selectedOpt?.ids.includes(c)}" :aria-label="card(c)" :title="catalog[card(c)].text" @pointerdown="beginHold(c,$event)" @pointerup="stopHold" @pointercancel="stopHold" @pointerleave="stopHold" @contextmenu.prevent="cardDetail=c" @click="tapCard(c)">
@@ -373,6 +386,11 @@ function send(skip=false){
     <template v-if="menu">
       <h2>对局菜单</h2>
       <p class="matchInfo">{{s.code?'房间 '+s.code:'单人演练'}}　{{v.ps.length}} 人　·　{{myRole}}</p>
+      <label class="counterPref">无懈可击
+        <select v-model="counterMode" aria-label="无懈可击响应">
+          <option value="ask">每次询问</option><option value="self">仅保护自己</option><option value="skip">自动跳过</option>
+        </select>
+      </label>
       <div class="menuOptions">
         <button @click="openModal('heroes')"><BookOpen/>武将图鉴</button><button @click="openModal('guide')"><HelpCircle/>玩法说明</button>
         <button @click="openModal('log')"><History/>对局战报</button><button @click="fast=!fast"><ChevronsRight/>{{fast?'正常动效':'快速动效'}}</button>
@@ -385,13 +403,15 @@ function send(skip=false){
     </template>
     <template v-else-if="inspectUnit">
       <h2>{{title(inspect)}}</h2>
-      <p>{{s.people[inspect].name}} · {{labelFor(inspect)}} · {{inspectUnit.hp}} / {{inspectUnit.max}} 体力 · 范围 {{inspectUnit.range}}{{!inspectUnit.dead&&v.me!==inspect?' · 距离 '+inspectUnit.dist:''}}</p>
+      <p>{{s.people[inspect].name}}{{s.people[inspect].online?'':' · 离线托管'}} · {{labelFor(inspect)}} · {{inspectUnit.hp}} / {{inspectUnit.max}} 体力 · 范围 {{inspectUnit.range}}{{!inspectUnit.dead&&v.me!==inspect?' · 距离 '+inspectUnit.dist:''}}</p>
+      <p v-if="inspectUnit.flipped">背面朝上 · 跳过下一回合</p>
+      <p v-if="inspectUnit.marks"><span v-for="(value,key) in inspectUnit.marks" :key="key">{{key}}{{['大雾','狂风'].includes(key)?'':value}}　</span></p>
       <div v-if="!inspectUnit.role" class="guessing">
         <small>身份推测 · 仅自己可见</small>
         <button v-for="r in ['忠臣','反贼','内奸','']" :key="r" @click="privateMark(r)">{{r||'清除'}}</button>
       </div>
       <div v-for="h of [inspectUnit.hero,inspectUnit.second]" :key="h">
-        <template v-if="h!=null"><b>{{heroes[h].team}} · {{heroes[h].name}}</b><p v-for="[name,txt] of heroes[h].skills" :key="name">{{name}}　{{txt}}</p></template>
+        <template v-if="h!=null"><b>{{heroes[h].team}} · {{heroes[h].name}}</b><p v-for="[name,txt] of heroes[h].skills" :key="name">{{name}} <b class="abilityState">{{skillState(v,inspect,name.split('（')[0])}}</b>　{{txt}}</p></template>
       </div>
       <p v-for="c in inspectUnit.gear" :key="c">{{card(c)}}　{{catalog[card(c)].text}}</p>
       <p v-for="c in inspectUnit.delay" :key="c">判定区 · {{delayName(c)}}</p>

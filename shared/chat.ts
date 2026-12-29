@@ -14,6 +14,10 @@ export function cleanChat(text:string){
   // Preserve joined emoji, discard invisible direction overrides and flatten pasted lines.
   return text.replace(/\s+/gu,' ').replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff]/gu,'').trim()
 }
+export function nickname(raw:string){
+  const name=cleanChat(raw)
+  return /[^\s\p{Cf}\p{M}]/u.test(name)&&Array.from(name).length<=10?name:''
+}
 export function chatProblem(text:string){
   if(!/[^\s\p{Cf}\p{M}]/u.test(text))return '请输入聊天内容'
   if(Array.from(text).length>CHAT_LENGTH)return '每条最多 '+CHAT_LENGTH+' 个字'

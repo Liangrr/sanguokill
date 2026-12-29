@@ -3,7 +3,7 @@ import {ref} from 'vue'
 import MatchStats from './MatchStats.vue'
 import BattleLog from './BattleLog.vue'
 import {account,busy,enter,loadAccount,profileState} from './session'
-type Report={lines:string[],winner:string,remaining:number,discarded:number,rows:Array<{hero:string,role:string,damage:number,kills:number,healing:number}>}
+type Report={frames?:number[][],lines:string[],winner:string,remaining:number,discarded:number,rows:Array<{hero:string,role:string,damage:number,kills:number,healing:number}>}
 const report=ref<Report>(),pending=ref(false),failed=ref(false)
 async function replay(id:string){
   if(pending.value)return
@@ -28,17 +28,21 @@ const format=(t:number)=>new Date(t).toLocaleString('zh-CN',{month:'2-digit',day
       <button class="logMore" @click="report=undefined">返回战绩</button>
       <h3>{{report.winner==='和局'?'和局':report.winner+'获胜'}}</h3>
       <MatchStats :rows="report.rows"/>
-      <BattleLog archived :lines="report.lines" :remaining="report.remaining" :discarded="report.discarded"/>
+      <BattleLog archived :frames="report.frames" :rows="report.rows" :lines="report.lines" :remaining="report.remaining" :discarded="report.discarded"/>
     </template>
     <template v-else-if="account">
       <p class="guestId">{{account.name}}　玩家编号 {{account.id}}</p>
       <div class="statsRow"><span><b>{{account.games}}</b>完赛</span><span><b>{{account.wins}}</b>胜</span><span><b>{{account.games-account.wins-account.draws}}</b>负</span><span><b>{{account.draws}}</b>平</span></div>
       <div class="returnRoom" v-for="r in account.rooms" :key="r.code">
-        <div><b>房间 {{r.code}}</b><small>{{r.size}} 人 · {{states[r.phase]}} {{r.online?'· 已在其他页面入席':''}}</small></div>
+        <div><b>房间 {{r.code}}</b><small>{{r.size}} 人 · {{r.paused?'已暂停':states[r.phase]}} {{r.online?'· 已在其他页面入席':''}}</small></div>
         <button class="secondary" :disabled="busy" @click="enter('recover',r.code)">{{r.online?'切换至此页':'回到房间'}}</button>
       </div>
-      <details v-if="account.heroes?.length"><summary>武将胜率</summary>
-        <div class="resultRow" v-for="h in account.heroes" :key="h.hero">{{h.hero}}<span>{{h.wins}} 胜 / {{h.games}} 场 · {{Math.round(100*h.wins/h.games)}}%</span></div>
+      <p v-if="account.heroes?.length">常用武将　<b>{{account.heroes.slice(0,3).map(h=>h.hero).join('、')}}</b></p>
+      <details v-if="account.roles?.length"><summary>身份与势力胜率</summary>
+        <div class="resultRow" v-for="h in account.roles" :key="h.role">{{h.role}}<span>{{h.wins}} 胜 / {{h.games}} 场 · {{Math.round(100*h.wins/h.games)}}%</span></div>
+      </details>
+      <details v-if="account.heroes?.length"><summary>武将胜率</summary><small>出场率按本人联机完赛场次计算，含随机分配。</small>
+        <div class="resultRow" v-for="h in account.heroes" :key="h.hero">{{h.hero}} · 出场 {{Math.round(h.games*100/account.games)}}%<span>{{h.wins}} 胜 / {{h.games}} 场 · {{Math.round(100*h.wins/h.games)}}%</span></div>
       </details>
       <details v-if="account.ranking?.length"><summary>本服胜场榜 · 匿名</summary>
         <small>前十名和我的名次，同胜场按完赛场数从少到多排列。</small>

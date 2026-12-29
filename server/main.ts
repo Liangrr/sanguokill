@@ -2,8 +2,9 @@ import {lan} from './lan.ts'
 import {createServer} from 'node:http'
 import type {IncomingMessage} from 'node:http'
 import type {Socket} from 'node:net'
-import {readFile} from 'node:fs/promises'
-import {gzipSync} from 'node:zlib'
+import {readFile,stat} from 'node:fs/promises'
+import {gzip} from 'node:zlib'
+import {promisify} from 'node:util'
 import {mkdirSync,readFileSync,existsSync,renameSync,readdirSync,unlinkSync} from 'node:fs'
 import {resolve,extname,sep} from 'node:path'
 import {service,device,makeToken} from './service.ts'
@@ -19,7 +20,24 @@ mkdirSync(dataDir,{recursive:true,mode:0o700})
 const path=resolve(dataDir,'rooms.db')
 const vite=process.argv.includes('--dev')?await (await import('vite')).createServer({server:{middlewareMode:true,hmr:{server}}}):null
 const startup=Date.now()
-const compressed=new Map<string,Buffer>()
+const compress=promisify(gzip)
+const compressed=new Map<string,{tag:string,body:Promise<Buffer>}>()
+function acceptsGzip(header=''){
+  const tokens=header.toLowerCase().split(',').map(s=>s.trim().split(/\s*;\s*/))
+  const item=tokens.find(([name])=>name==='gzip')??tokens.find(([name])=>name==='*')
+  if(!item)return false
+  const q=item.find(p=>/^q\s*=/.test(p))
+  return !q||Number(q.split('=')[1])>0
+}
+function assetBody(file:string,tag:string){
+  const hit=compressed.get(file)
+  if(hit?.tag===tag)return hit.body
+  // Share the in-flight compression when several seats join at once.
+  const body=readFile(file).then(bytes=>compress(bytes))
+  compressed.set(file,{tag,body})
+  body.catch(()=>{if(compressed.get(file)?.body===body)compressed.delete(file)})
+  return body
+}
 let lastBackup=0
 function localAdmin(req:IncomingMessage){
   const h=req.headers
@@ -74,6 +92,17 @@ server.on('request',async(req,res)=>{
         const page=Math.max(0,Math.min(100000,Math.trunc(Number(url.searchParams.get('page'))||0)))
         return json({...app.summary(url.searchParams.get('q')||'',page),addresses:addresses(),autoStatus,startup,path,version})
       }
+      if((route==='/manage/bans'||route==='/manage/close')&&req.method==='POST'&&req.headers.origin==='http://'+req.headers.host){
+        const args=url.searchParams
+        try{
+          if(route==='/manage/bans'){
+            const raw=args.get('ids')
+            if(raw===null||raw&&!/^\d+(,\d+)*$/.test(raw))return json({error:'禁将编号无效'},400)
+            app.ban(raw?raw.split(',').map(Number):[],args.get('before')??'-')
+          }else app.closeRoom(args.get('code')||'',Number(args.get('key')),Number(args.get('updated')),args.get('match')||undefined)
+          return json({ok:true})
+        }catch(e){return json({error:e instanceof Error&&!('code' in e)?e.message:'保存失败'},409)}
+      }
       if(route==='/manage/backup'&&req.method==='POST'&&req.headers.origin==='http://'+req.headers.host){
         if(Date.now()-lastBackup<10000)return json({error:'刚完成备份，请稍后再试'},429)
         const name=app.backup();lastBackup=Date.now()
@@ -86,18 +115,27 @@ server.on('request',async(req,res)=>{
     const name=decodeURIComponent(route)
     const file=resolve(root,'.'+(name==='/'?'/index.html':name))
     if(!file.startsWith(root+sep)||!types[extname(file)])return deny()
+    const info=await stat(file,{bigint:true}).catch(()=>null)
+    if(!info?.isFile())return deny()
     const bundled=name.startsWith('/assets/')
-    const zipped=bundled&&/\.(css|js)$/.test(file)&&/\bgzip\b/.test(req.headers['accept-encoding']||'')
-    if(bundled)res.setHeader('Vary','Accept-Encoding')
-    let data=(zipped&&compressed.get(file))||await readFile(file).catch(()=>null)
-    if(data&&zipped){
-      if(!compressed.has(file)){data=gzipSync(data);compressed.set(file,data)}
-      res.setHeader('Content-Encoding','gzip')
+    const negotiable=bundled&&/\.(css|js)$/.test(file)
+    const zipped=negotiable&&acceptsGzip(req.headers['accept-encoding'])
+    if(negotiable)res.setHeader('Vary','Accept-Encoding')
+    const tag='W/"'+info.size+'-'+info.mtimeNs+'-'+info.ctimeNs+'"'
+    res.setHeader('ETag',tag)
+    res.setHeader('Cache-Control',bundled?'public,max-age=31536000,immutable':'no-cache')
+    if(req.headers['if-none-match']?.split(',').some(t=>t.trim()==='*'||t.trim().replace(/^W\//,'')===tag.slice(2))){
+      res.writeHead(304);res.end();return
     }
-    if(!data)return deny()
-    res.writeHead(200,{'Content-Type':types[extname(file)],'Cache-Control':name.startsWith('/assets/')?'public,max-age=31536000,immutable':'no-cache'})
-    res.end(data)
-  }catch{json({ok:false,error:'请求失败，请检查服务和数据目录'},503)}
+    const data=zipped?await assetBody(file,tag):req.method==='HEAD'?null:await readFile(file)
+    if(zipped)res.setHeader('Content-Encoding','gzip')
+    res.writeHead(200,{'Content-Type':types[extname(file)],'Content-Length':data?.length??String(info.size)})
+    res.end(req.method==='HEAD'?undefined:data)
+  }catch{
+    res.removeHeader('ETag')
+    res.setHeader('Cache-Control','no-store')
+    json({ok:false,error:'请求失败，请检查服务和数据目录'},503)
+  }
 })
 // Account for pending browser preconnects as well as upgraded connections.
 const clients=new Set<Socket>()

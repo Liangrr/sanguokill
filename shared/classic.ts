@@ -1,6 +1,9 @@
 // A JSON-serializable rules engine. Only the pending player's legal choices
 // are projected to that seat. Each effect finishes before the next queued job.
 import {catalog,officers as heroes,heroIds,originalIds,deputyId} from './book.ts'
+import {candidates,readPool,weighted} from './pool.ts'
+import type {HeroPool} from './pool.ts'
+import {publicDamage} from './impact.ts'
 import {check} from './validation.ts'
 export const suits=['♠','♥','♣','♦']
 const names=Object.keys(catalog)
@@ -13,6 +16,11 @@ export const card=(id:number)=>pack[id]?.name??''
 export const face=(id:number)=>pack[id]?pack[id].suit+(['A','2','3','4','5','6','7','8','9','10','J','Q','K'][pack[id].rank-1]):''
 export const kind=(id:number)=>catalog[card(id)]?.type
 export const slash=(n:string)=>['杀','火杀','雷杀'].includes(n)
+export type SlashTone='red'|'black'|'mixed'
+export function slashTone(ids:number[]):SlashTone{
+  if(!ids.length||ids.some(c=>!pack[c]))return 'mixed'
+  return ids.every(c=>pack[c].red)?'red':ids.every(c=>!pack[c].red)?'black':'mixed'
+}
 export const roleGoal:Record<string,string>={先手:'击败对手',后手:'击败对手',地主:'击败两名农民',农民:'与另一名农民合力击败地主',主公:'消灭所有反贼与内奸',忠臣:'保护主公，消灭反贼和内奸',反贼:'击败主公，防止内奸独活',内奸:'清除其他人，最后单挑主公'}
 export function roles(n:number){
   if(n===2)return ['先手','后手']
@@ -39,16 +47,16 @@ function mix<T>(state:RandomState,a:T[]){
   return a
 }
 export type Score={damage:number,kills:number,healing:number}
-type Player={delayAs?:Record<number,string>,score?:Score,second?:number,hero:number,role:string,hp:number,max:number,dead:boolean,linked:boolean,hand:number[],gear:number[],delay:number[],attitude:number}
+type Player={marks?:Record<string,number>,flipped?:boolean,delayAs?:Record<number,string>,score?:Score,second?:number,hero:number,role:string,hp:number,max:number,dead:boolean,linked:boolean,hand:number[],gear:number[],delay:number[],attitude:number}
 export type Choice={id:string,label:string,ids:number[],min:number,max:number,targets:number[],lo:number,hi:number,byCard?:Record<number,number[]>,links?:Record<number,number[]>,fixed?:number,zone?:'hand'|'gear'|'delay',shown?:number}
 export type Action={id:string,ids?:number[],targets?:number[]}
-type J={k:string,a:number,b:number,n:string,c:number,x:number,order?:number[],slots?:number[],flag?:boolean,chain?:boolean,ignore?:boolean,sub?:J,yes?:J,no?:J,extra?:number,weapon?:string,avoid?:number[],skills?:string[],redSlash?:boolean}
+type J={k:string,a:number,b:number,n:string,c:number,x:number,order?:number[],slots?:number[],flag?:boolean,chain?:boolean,ignore?:boolean,sub?:J,yes?:J,no?:J,extra?:number,weapon?:string,avoid?:number[],skills?:string[],redSlash?:boolean,tone?:SlashTone}
 type Wait={i:number,text:string,opts:Choice[],job:J}
 // A short public history is enough to redraw the table after reconnecting.
 // A physical card goes here only after a public play or reveal.
 export type TableEvent={fxOnly?:boolean,seq:number,by:number,name:string,targets:number[],cid?:number,judge?:{result:number,outcome:string}}
 export type Classic={
-  rosterVersion?:2,
+  triggered?:number[],frames?:number[][],rules?:1|2|3,extraSeat?:number,resumeAfter?:number,roster?:HeroPool,rosterVersion?:2,
   started?:number,events?:TableEvent[],
   picks?:(number|null)[],seed?:number,rng?:number,practiceHero?:number,showcase?:boolean,turnCount?:number,
   skipCounters?:Record<number,number>,
@@ -95,6 +103,7 @@ function front(d:Classic,...js:J[]){
 }
 const note=(d:Classic,s:string)=>{d.log.push(s)}
 function publish(d:Classic,e:Omit<TableEvent,'seq'>){
+  if(d.rules&&skill(d.ps[e.by],e.name)&&!d.triggered?.includes(e.by))(d.triggered??=[]).push(e.by)
   const list=d.events??=[]
   list.push({...e,seq:(list.at(-1)?.seq??0)+1})
   if(list.length>20)list.shift()
@@ -114,7 +123,7 @@ export function distance(d:Classic,a:number,b:number,exclude=-1){
   const ring=order(d,a),i=ring.indexOf(b),p=d.ps[a],t=d.ps[b]
   if(a===b)return 0
   if(!t||t.dead||p.dead)return Infinity
-  return Math.max(1,Math.min(i,ring.length-i)-Number(skill(p,'马术'))-Number(p.gear.some(c=>c!==exclude&&kind(c)==='进攻马'))+Number(t.gear.some(c=>kind(c)==='防御马')))
+  return Math.max(1,Math.min(i,ring.length-i)-Number(skill(p,'马术')||skill(p,'追击'))+Number(skill(t,'飞影'))-Number(p.gear.some(c=>c!==exclude&&kind(c)==='进攻马'))+Number(t.gear.some(c=>kind(c)==='防御马')))
 }
 const range=(p:Player,c=-1)=>weapon(p)===c?1:catalog[armed(p)]?.range||1
 const emptyCity=(p:Player)=>skill(p,'空城')&&!p.hand.length
@@ -129,7 +138,10 @@ function attackable(d:Classic,a:number,exclude=-1){
   return reach.filter(i=>(only==null||only===i)&&!emptyCity(d.ps[i]))
 }
 function handLimit(d:Classic,i:number){
-  return Math.max(0,d.ps[i].hp-Number(d.turn===i&&d.used.includes('妄尊')))
+  const p=d.ps[i]
+  const bonus=2*Number(skill(p,'绝境'))+Number(skill(p,'星守'))+Number(p.linked&&d.ps.some(u=>skill(u,'结营')))
+  const penalty=Number(p.hp<p.max&&d.ps.some((u,j)=>j!==i&&skill(u,'止啼')&&distance(d,j,i)<=1))
+  return Math.max(0,p.hp+bonus-penalty-Number(d.turn===i&&d.used.includes('妄尊')))
 }
 function top(d:Classic,n:number){
   const ids:number[]=[]
@@ -152,8 +164,13 @@ function remove(arr:number[],x:number){const i=arr.indexOf(x);if(i>=0)arr.splice
 function lose(d:Classic,a:number,c:number,dest=d.bin){
   const p=d.ps[a]
   if(remove(p.hand,c)){
+    if(a!==d.turn&&skill(p,'屯田'))change(p,'田',1)
     if(!p.hand.length&&skill(p,'连营'))front(d,job('bonus',a,a,'连营'))
   }else if(remove(p.gear,c)){
+    if(skill(p,'旋风')){
+      const b=richest(d,a)
+      if(b!=null){randomHand(d,b);effect(d,a,'旋风',[b])}
+    }
     if(card(c)==='白银狮子')heal(d,a)
     if(skill(p,'枭姬'))front(d,job('bonus',a,a,'枭姬',-1,2))
   }else if(!remove(p.delay,c))return
@@ -166,6 +183,11 @@ function resetTurn(d:Classic){
   const a=d.turn
   d.phase='准备';note(d,'第 '+d.round+' 轮 · '+hero(d,a))
   const p=d.ps[a]
+  if(skill(p,'七星'))weatherEnds(d,a)
+  if(p.flipped){
+    p.flipped=false;note(d,hero(d,a)+' 翻回正面，跳过回合');d.tasks.push(job('next',a));return
+  }
+  if(heroes[p.hero].group)prepareExpansion(d,a)
   if(skill(p,'观星'))front(d,job('stars',a))
   if(skill(p,'洛神'))front(d,job('beauty',a))
   if(p.role==='主公')for(const i of order(d))if(skill(d.ps[i],'妄尊'))front(d,job('wangzun',i,a))
@@ -183,22 +205,37 @@ export function prepareIdentities(n:number,solo:boolean){
   const seed=freshSeed(),{rs}=seatOrder({rng:seed},n,solo,2)
   return {seed,roles:rs,lord:rs.indexOf('主公')}
 }
-export function newClassic(n:number,practiceHero?:number,nation=false,seed=freshSeed(),showcase=false,picks?:(number|null)[],rosterVersion:1|2=2):Classic{
+export function newClassic(n:number,practiceHero?:number,nation=false,seed=freshSeed(),showcase=false,picks?:(number|null)[],rosterVersion:1|2=2,roster?:HeroPool,modern:boolean|1|2|3=true):Classic{
   check(Number.isInteger(n)&&n>=2&&n<=12,'人数应为 2～12')
   check(!nation||n>=4&&n<=8,'国战需要 4～8 人')
   // A different pool length consumes a different number of random draws. Replay old seeds with the original pool.
   const state={rng:seed},solo=practiceHero!==undefined,{hs,rs}=seatOrder(state,n,solo,rosterVersion)
-  if(solo){
-    const h=hs.includes(practiceHero!)?practiceHero!:11
-    remove(hs,h);hs.unshift(h)
-  }
-  if(picks){
-    check(!nation&&(!solo||picks[0]===practiceHero)&&picks.length<=n,'当前模式不可指定武将')
-    const selected=picks.filter((v):v is number=>v!=null)
-    check(new Set(selected).size===selected.length&&selected.every(h=>hs.includes(h)),'选将无效')
-    for(const [seat,h] of picks.entries())if(h!=null){
-      const from=hs.indexOf(h)
-      ;[hs[seat],hs[from]]=[h,hs[seat]]
+  if(roster){
+    check(!nation&&(!picks||picks.length<=n&&(!solo||picks[0]===practiceHero)),'当前模式不可指定武将')
+    roster=readPool(roster,n)
+    const fixed=picks??(solo?[practiceHero!]:[])
+    const used=fixed.filter((v):v is number=>v!=null)
+    candidates(roster,n,used)
+    for(let i=0;i<n;i++){
+      if(fixed[i]!=null){hs[i]=fixed[i]!;continue}
+      const pool=candidates(roster,n,used)
+      check(pool.length,'选将后武将池不足')
+      hs[i]=weighted(roster,pool,n=>roll(state,n))
+      used.push(hs[i])
+    }
+  }else{
+    if(solo){
+      const h=hs.includes(practiceHero!)?practiceHero!:11
+      remove(hs,h);hs.unshift(h)
+    }
+    if(picks){
+      check(!nation&&(!solo||picks[0]===practiceHero)&&picks.length<=n,'当前模式不可指定武将')
+      const selected=picks.filter((v):v is number=>v!=null)
+      check(new Set(selected).size===selected.length&&selected.every(h=>hs.includes(h)),'选将无效')
+      for(const [seat,h] of picks.entries())if(h!=null){
+        const from=hs.indexOf(h)
+        ;[hs[seat],hs[from]]=[h,hs[seat]]
+      }
     }
   }
   const pairs:number[][]=[]
@@ -220,16 +257,22 @@ export function newClassic(n:number,practiceHero?:number,nation=false,seed=fresh
     const max=nation?Math.floor((heroes[hero].hp+heroes[second].hp)/2):heroes[hero].hp+Number(role==='主公'||role==='地主')
     return {hero,second,role,max,hp:max,hand:[],gear:[],delay:[],dead:false,linked:false,attitude:0}
   })
-  const d:Classic={started:Date.now(),events:[],nation,ps,deck:mix(state,pack.map((_,i)=>i)),seed,rng:state.rng,actions:[],picks,practiceHero,turnCount:1,showcase,bin:[],pool:[],tasks:[],wait:null,turn:nation?0:rs.indexOf(roles(n)[0]),round:1,phase:'',log:[],winner:'',used:[],gift:0,attacks:0,drunk:false,naked:false,skipDraw:false,skipPlay:false}
+  const d:Classic={started:Date.now(),events:[],nation,ps,deck:mix(state,pack.map((_,i)=>i)),seed,rng:state.rng,actions:[],picks:picks?.slice(),practiceHero,turnCount:1,showcase,bin:[],pool:[],tasks:[],wait:null,turn:nation?0:rs.indexOf(roles(n)[0]),round:1,phase:'',log:[],winner:'',used:[],gift:0,attacks:0,drunk:false,naked:false,skipDraw:false,skipPlay:false}
+  if(modern)d.rules=modern===true?3:modern
   if(rosterVersion===2)d.rosterVersion=2
+  if(roster)d.roster=roster
   if(solo){
     const opener=showcase?['五谷丰登','万箭齐发','铁索连环','火杀','无中生有','桃园结义']:['杀','闪','无中生有','无懈可击','借刀杀人','诸葛连弩']
     if(showcase)d.deck.sort((a,b)=>Number(card(a)==='无懈可击')-Number(card(b)==='无懈可击'))
     const sample=opener.map(n=>d.deck.splice(d.deck.findIndex(id=>card(id)===n),1)[0])
     d.deck.unshift(...sample.slice(0,4));d.deck.splice(n*4,0,...sample.slice(4))
   }
-  ps.forEach((_,i)=>draw(d,i,4))
-  resetTurn(d);run(d)
+  ps.forEach((p,i)=>{
+    draw(d,i,4)
+    if(skill(p,'七星'))change(p,'星',7)
+    if(skill(p,'狂暴'))change(p,'暴怒',2)
+  })
+  resetTurn(d);run(d);recordFrame(d)
   return d
 }
 export function classicView(d:Classic,i:number,logFrom=0){
@@ -240,8 +283,13 @@ export function classicView(d:Classic,i:number,logFrom=0){
     name:j.n,by:j.a,target:j.b,cid:j.c,negated:!!j.flag,kind:j.k,judging:j.k==='result'?j.extra:undefined
   }:null
   const harvest=d.harvest??(d.pool.length?{cards:d.pool,taken:{} as Record<number,number>}:undefined)
-  return {counterSkipped:d.skipCounters?.[i]===d.round,
+  const usedBy=d.ps.map((u,seat)=>d.used.flatMap(key=>{
+    const [name,owner]=key.split('@')
+    return seat===(owner===undefined?d.turn:Number(owner))&&skill(u,name)?[name]:[]
+  }))
+  return {usedSkills:usedBy[d.turn],usedBy,piercing:d.turn===i&&d.used.includes('无前'),counterSkipped:d.skipCounters?.[i]===d.round,
     handLimit:handLimit(d,i),forcedTarget:mine&&j?.k==='play'?tongji(d,inReach(d,i)):undefined,
+    inspected:mine&&j?.k==='inspect'?[...d.ps[j.b].hand]:undefined,
     taking:mine&&j?.k==='take'?{name:j.n,gain:gainCard(j.n),remaining:j.x}:null,
     discarded:d.bin.length,rescue:j?.k==='rescue'?j.b:null,
     harvest:harvest?{cards:[...harvest.cards],taken:{...harvest.taken},choosing:j?.k==='harvest'}:null,
@@ -281,13 +329,21 @@ export function classicMove(d:Classic,i:number,m:Action){
   d.actions?.push(move)
   d.wait=null
   execute(d,w.job,move)
-  run(d)
+  run(d);recordFrame(d)
+}
+// Public board checkpoints. Keep the latest state for a line if responses are silent.
+function recordFrame(d:Classic){
+  if(!d.rules)return
+  const frames=d.frames??=[]
+  const next=[d.log.length,d.turn,d.round,...d.ps.map(p=>p.dead?-99:p.hp)]
+  if(frames.at(-1)?.[0]===next[0])frames.pop()
+  frames.push(next)
 }
 // Replay only on the host. Never project the action stream, which can contain
 // private choices. A prefix reproduces an intermediate pending decision.
 export function replayClassic(saved:Classic,steps=saved.actions?.length??0){
   check(saved.seed!=null&&saved.actions&&Number.isInteger(steps)&&steps>=0&&steps<=saved.actions.length,'缺少有效的回放记录')
-  const d=newClassic(saved.ps.length,saved.practiceHero,saved.nation,saved.seed,saved.showcase,saved.picks,saved.rosterVersion??1)
+  const d=newClassic(saved.ps.length,saved.practiceHero,saved.nation,saved.seed,saved.showcase,saved.picks,saved.rosterVersion??1,saved.roster,saved.rules??false)
   d.started=saved.started
   for(const action of saved.actions.slice(0,steps))classicMove(d,d.wait!.i,action)
   return d
@@ -300,16 +356,200 @@ function run(d:Classic){
   }
   if(d.winner){d.phase='终局';d.tasks=[];d.wait=null}
 }
+// 武将标记随牌局保存，公开计数；暗牌仍只通过当前操作者的选项投影。
+function mark(p:Player,name:string){return p.marks?.[name]??0}
+function change(p:Player,name:string,n:number){
+  const marks=p.marks??={}
+  marks[name]=(marks[name]??0)+n
+  if(marks[name]===0)delete marks[name]
+}
+function randomHand(d:Classic,i:number,to=d.bin){
+  const hand=d.ps[i].hand
+  if(!hand.length)return
+  const c=hand[roll(d,hand.length)]
+  lose(d,i,c,to)
+  return c
+}
+function richest(d:Classic,a:number){
+  return order(d,a).filter(i=>i!==a&&d.ps[i].hand.length).sort((i,j)=>d.ps[j].hand.length-d.ps[i].hand.length)[0]
+}
+function once(d:Classic,a:number,name:string){
+  const key=name+'@'+a
+  if(d.used.includes(key))return false
+  d.used.push(key)
+  effect(d,a,name)
+  return true
+}
+function weatherEnds(d:Classic,a:number){
+  for(const p of d.ps)for(const name of ['狂风','大雾'])if(mark(p,name)===a+1)delete p.marks![name]
+}
+function prepareExpansion(d:Classic,a:number){
+  const p=d.ps[a]
+  if(skill(p,'结营'))p.linked=true
+  const bonus=(s:string,n:number)=>{if(n&&skill(p,s)){draw(d,a,n);effect(d,a,s)}}
+  bonus('绝境',Number(p.hp<p.max))
+  bonus('英魂',p.max-p.hp)
+  bonus('红颜',Number(p.hand.some(v=>pack[v].suit==='♠')))
+  if(skill(p,'拜印')&&mark(p,'忍')>=4&&!mark(p,'拜印')){
+    change(p,'拜印',1);p.max--;p.hp=Math.min(p.hp,p.max);announce(d,a,'拜印')
+  }
+  if(skill(p,'魂姿')&&p.hp===1&&!mark(p,'魂姿')){
+    change(p,'魂姿',1);heal(d,a);announce(d,a,'魂姿')
+  }
+  if(skill(p,'志继')&&!p.hand.length&&!mark(p,'志继')){
+    change(p,'志继',1);heal(d,a);draw(d,a,2);announce(d,a,'志继')
+  }
+  bonus('拜印',2*mark(p,'拜印'))
+  bonus('魂姿',mark(p,'魂姿'))
+}
+function finishExpansion(d:Classic,a:number){
+  const p=d.ps[a]
+  if(skill(p,'励战')){
+    const injured=order(d).filter(i=>d.ps[i].hp<d.ps[i].max)
+    if(injured.length)announce(d,a,'励战',injured)
+    for(const i of injured)draw(d,i,1)
+  }
+  if(skill(p,'绝地')&&p.hp<=2){draw(d,a,2);effect(d,a,'绝地')}
+  if(skill(p,'镇骨')&&p.hand.length<3){draw(d,a,3-p.hand.length);effect(d,a,'镇骨')}
+  if(skill(p,'星垒')&&!p.gear.some(v=>kind(v)==='防具')){draw(d,a,1);effect(d,a,'星垒')}
+  if(skill(p,'劫营')){
+    const b=richest(d,a)
+    if(b!=null){randomHand(d,b,p.hand);announce(d,a,'劫营',[b])}
+  }
+}
+// Versioned choices keep active games and the saved action stream reproducible.
+const since2=(d:Classic)=>(d.rules??0)>=2
+// Only a physical last hand card qualifies. Paying with equipment leaves the hand intact.
+function maxTargets(d:Classic,p:Player,handCard:boolean,converted=false){
+  if(converted&&!since2(d))return 1
+  const halberd=has(p,'方天画戟')&&handCard&&p.hand.length===1?2:0
+  const extra=skill(p,'誓仇')?Math.max(0,p.max-p.hp):0
+  return 1+(since2(d)?halberd+extra:Math.max(halberd,extra))
+}
+function extensionOptions(d:Classic,a:number,add:(o:Choice)=>void,shoot:boolean){
+  const p=d.ps[a],alive=order(d,a),others=alive.slice(1),withHand=others.filter(i=>d.ps[i].hand.length)
+  const black=p.hand.filter(c=>!pack[c].red),other=p.hand.filter(c=>kind(c)!=='基本牌')
+  const suit=(s:string)=>p.hand.filter(c=>pack[c].suit===s)
+  function offer(n:string,targets:number[]=[],ids?:number[],cost=ids?1:0,lo=targets.length?1:0,hi=lo){
+    if(skill(p,n)&&!d.used.includes(n)&&!mark(p,n))add(action(n,n,ids,cost,cost,targets,lo,hi))
+  }
+  const one=(n:string,targets:number[],ids?:number[],cost=ids?1:0)=>offer(n,targets,ids,cost,1)
+  one('离魂',withHand.filter(i=>!heroes[d.ps[i].hero].female),p.hand)
+  one('良助',alive.filter(i=>d.ps[i].hp<d.ps[i].max),own(p))
+  const forced=d.rules===3?tongji(d,inReach(d,a)):undefined
+  const virtualSlash=(i:number)=>!emptyCity(d.ps[i])&&(forced==null||i===forced)
+  one('伪溃',withHand.filter(virtualSlash))
+  offer('引兵',[],other)
+  if(skill(p,'武神')){
+    const only=tongji(d,inReach(d,a))
+    offer('武神',others.filter(i=>!emptyCity(d.ps[i])&&(only==null||i===only)),suit('♥'),1,1,maxTargets(d,p,true,true))
+  }
+  one('攻心',withHand)
+  offer('业炎',others,undefined,0,1,3)
+  if(mark(p,'星')){
+    one('狂风',others)
+    one('大雾',alive)
+  }
+  if(mark(p,'暴怒')>=2)offer('无前')
+  if(mark(p,'暴怒')>=6)offer('神愤')
+  if(skill(p,'龙魂')){
+    if(p.hp<p.max)add(action('龙魂桃','龙魂 · 桃',suit('♥'),1))
+    if(shoot)add(action('龙魂火杀','龙魂 · 火杀',suit('♦'),1,1,attackable(d,a),1,maxTargets(d,p,true,true)))
+  }
+  one('龙怒',others.filter(virtualSlash),p.hand)
+  if(mark(p,'军略'))one('摧克',others)
+  if(mark(p,'军略')>=2&&others.some(i=>d.ps[i].linked))offer('绽火')
+  one('魄袭',withHand,p.hand)
+  offer('鬼道',[],black)
+  offer('连环',alive,suit('♣'),1,1,2)
+  one('驱虎',others.filter(i=>d.ps[i].hp>p.hp),p.hand)
+  one('强袭',inReach(d,a))
+  one('好施',others)
+  offer('缔盟',others,p.hand,1,2)
+  if(p.hp<p.max)one('放逐',others,p.hand)
+  one('挑衅',withHand)
+  if(mark(p,'田')>=2)one('急袭',withHand)
+  one('奇制',others,own(p))
+  offer('成略',[],p.hand)
+  one('怀橘',alive.filter(i=>!mark(d.ps[i],'橘')))
+  offer('落英',[],suit('♣'))
+  one('义勇',others,black)
+  offer('三恇',withHand,p.hand,1,1,2)
+  offer('决堰',[],p.gear)
+  offer('怀柔',[],other)
+  one('威震',others,p.hand,2)
+}
+function playExtension(d:Classic,a:number,m:Required<Action>){
+  const {id:n,ids,targets:ts}=m,p=d.ps[a],b=ts[0]??a,t=d.ps[b],others=order(d,a).slice(1)
+  const spend=(resource:string,cost:number)=>change(p,resource,-cost)
+  if(n==='龙魂桃'||n==='龙魂火杀'||n==='武神'||n==='连环'){
+    discard(d,a,ids)
+    if(n==='龙魂桃')heal(d,a)
+    else if(n==='龙魂火杀')launch(d,a,ts,'火杀',ids[0])
+    else if(n==='连环')tactic(d,a,'铁索连环',ids[0],ts)
+    else launch(d,a,ts,'杀',ids[0],undefined,false)
+    return
+  }
+  d.used.push(n)
+  discard(d,a,ids)
+  switch(n){
+    case '离魂':randomHand(d,b,p.hand);randomHand(d,b,p.hand);break
+    case '良助':
+      heal(d,b,1,a);draw(d,a,1)
+      if(!mark(p,'返乡')){change(p,'返乡',1);p.max++;heal(d,a);announce(d,a,'返乡')}
+      break
+    case '强袭':case '伪溃':
+      p.hp--
+      if(n==='伪溃')randomHand(d,b)
+      front(d,job('rescue',a,a),n==='伪溃'?shot(d,a,b,'杀',-1):hurt(a,b,n))
+      break
+    case '引兵':case '鬼道':case '成略':draw(d,a,2);break
+    case '攻心':front(d,job('inspect',a,b));break
+    case '业炎':case '绽火':{
+      change(p,n,1)
+      if(n==='绽火')spend('军略',2)
+      const targets=n==='绽火'?others.filter(i=>d.ps[i].linked):ts
+      front(d,...targets.map(i=>hurt(a,i,'火攻')))
+      break
+    }
+    case '狂风':case '大雾':spend('星',1);(t.marks??={})[n]=a+1;break
+    case '无前':spend('暴怒',2);break
+    case '神愤':spend('暴怒',6);front(d,...others.map(i=>hurt(a,i,n)));break
+    case '龙怒':launch(d,a,ts,'火杀',-1,undefined,false);break
+    case '摧克':case '威震':case '义勇':case '驱虎':
+      if(n==='摧克')spend('军略',1)
+      if(n==='威震')draw(d,a,1)
+      front(d,hurt(a,b,n));break
+    case '魄袭':randomHand(d,b);randomHand(d,b);break
+    case '好施':draw(d,a,2);draw(d,b,2);break
+    case '缔盟':{
+      const u=d.ps[ts[1]],left=[...t.hand],right=[...u.hand]
+      for(const c of left)lose(d,b,c,u.hand)
+      for(const c of right)lose(d,ts[1],c,t.hand)
+      break
+    }
+    case '放逐':t.flipped=!t.flipped;draw(d,b,1);break
+    case '挑衅':if(slash(card(randomHand(d,b)??-1)))draw(d,a,1);break
+    case '急袭':spend('田',2);randomHand(d,b,p.hand);break
+    case '奇制':draw(d,a,1);draw(d,b,1);randomHand(d,b);break
+    case '怀橘':change(t,'橘',1);break
+    case '决堰':case '落英':draw(d,a,3);break
+    case '三恇':for(const i of ts)randomHand(d,i);break
+    case '怀柔':draw(d,a,1);heal(d,a);break
+    default:throw Error('未知的扩展技能')
+  }
+}
+
 const group=['南蛮入侵','万箭齐发','五谷丰登','桃园结义']
-const asAttack=(p:Player,c:number)=>slash(card(c))||skill(p,'武圣')&&pack[c].red||skill(p,'龙胆')&&card(c)==='闪'
-const asDodge=(p:Player,c:number)=>card(c)==='闪'||skill(p,'倾国')&&!pack[c].red||skill(p,'龙胆')&&slash(card(c))
+const asAttack=(p:Player,c:number)=>slash(card(c))||skill(p,'武神')&&pack[c].suit==='♥'&&p.hand.includes(c)||skill(p,'龙魂')&&pack[c].suit==='♦'&&p.hand.includes(c)||skill(p,'武圣')&&pack[c].red||skill(p,'龙胆')&&card(c)==='闪'
+const asDodge=(p:Player,c:number)=>card(c)==='闪'||skill(p,'龙魂')&&pack[c].suit==='♣'||skill(p,'倾国')&&!pack[c].red||skill(p,'龙胆')&&slash(card(c))
 function allies(d:Classic,a:number,need:string){
   const p=d.ps[a],f=need==='杀'?'蜀':'魏'
   return skill(p,need==='杀'?'激将':'护驾')?order(d,a).filter(i=>i!==a&&heroes[d.ps[i].hero].team===f):[]
 }
 function playChoices(d:Classic,a:number){
   const p=d.ps[a],others=order(d,a).filter(i=>i!==a),alliesAndSelf=[a,...others],opts:Choice[]=[]
-  const shoot=!d.attacks||has(p,'诸葛连弩')||skill(p,'咆哮')
+  const shoot=d.attacks<1+Number(d.used.includes('诈降')||d.used.includes('成略'))||has(p,'诸葛连弩')||skill(p,'咆哮')
   const add=(opt:Choice)=>{if(opt.targets.length>=opt.lo&&opt.ids.length>=opt.min)opts.push(opt)}
   for(const c of p.hand){
     const n=card(c)
@@ -317,7 +557,7 @@ function playChoices(d:Classic,a:number){
     let ts:number[]=[],lo=0,hi=0,links:Choice['links']
     if(slash(n)){
       if(!shoot)continue
-      ts=attackable(d,a);lo=1;hi=has(p,'方天画戟')&&p.hand.length===1?3:1
+      ts=attackable(d,a);lo=1;hi=maxTargets(d,p,true)
     }else if(n==='借刀杀人'){
       links={}
       for(const b of others)if(armed(d.ps[b])&&attackable(d,b).length)links[b]=attackable(d,b)
@@ -361,15 +601,16 @@ function playChoices(d:Classic,a:number){
   if(p.hand.length)active('反间',[],0,0,others,1)
   if(shoot){
     const ts=attackable(d,a)
-    active('龙胆',p.hand.filter(c=>card(c)==='闪'),1,1,ts,1)
-    active('丈八蛇矛',p.hand,2,2,ts,1)
-    active('朱雀羽扇',p.hand.filter(c=>card(c)==='杀'),1,1,ts,1)
+    active('龙胆',p.hand.filter(c=>card(c)==='闪'),1,1,ts,1,maxTargets(d,p,true,true))
+    active('丈八蛇矛',p.hand,2,2,ts,1,maxTargets(d,p,false,true))
+    active('朱雀羽扇',p.hand.filter(c=>card(c)==='杀'),1,1,ts,1,maxTargets(d,p,true,true))
     if(skill(p,'武圣')){
       const reds=own(p).filter(c=>pack[c].red&&attackable(d,a,c).length&&(!d.attacks||card(c)!=='诸葛连弩'))
-      for(const c of reds)add(action('武圣'+c,'武圣 · '+card(c),[c],1,1,attackable(d,a,c),1))
+      for(const c of reds)add(action('武圣'+c,'武圣 · '+card(c),[c],1,1,attackable(d,a,c),1,maxTargets(d,p,p.hand.includes(c),true)))
     }
     if(allies(d,a,'杀').length)active('激将',[],0,0,ts,1)
   }
+  if(heroes[p.hero].group)extensionOptions(d,a,add,shoot)
   opts.push(action('end','结束出牌'))
   return opts
 }
@@ -377,15 +618,17 @@ function hurt(a:number,b:number,n='',c=-1,x=1){return job('hurt',a,b,n,c,x)}
 function req(a:number,b:number,n:string,yes:J,no:J,x=1):J{return {...job('req',a,b,n,-1,x),yes,no}}
 function shot(d:Classic,a:number,b:number,n:string,c:number,x=1):J{
   const w=armed(d.ps[a])
-  return {...job('shot',a,b,n,c,x),weapon:w,ignore:w==='青釭剑'}
+  return {...job('shot',a,b,n,c,x),weapon:w,ignore:w==='青釭剑'||d.turn===a&&d.used.includes('无前')}
 }
-function launch(d:Classic,a:number,ts:number[],n:string,c:number,redSlash?:boolean){
+function launch(d:Classic,a:number,ts:number[],n:string,c:number,tone?:SlashTone,counts=true){
   if(d.attacks&&skill(d.ps[a],'咆哮'))effect(d,a,'咆哮',ts)
   if(skill(d.ps[a],'无双'))effect(d,a,'无双',ts)
-  d.attacks++
+  if(counts)d.attacks++
+  if(d.attacks===2&&skill(d.ps[a],'替身')){draw(d,a,2);effect(d,a,'替身')}
+  if(skill(d.ps[a],'激昂')&&(since2(d)&&tone?tone==='red':pack[c]?.red)){draw(d,a,1);effect(d,a,'激昂')}
   const power=1+Number(d.drunk)+Number(d.naked)
   d.drunk=false
-  front(d,...ts.map(i=>({...shot(d,a,i,n,c,power),redSlash})))
+  front(d,...ts.map(i=>({...shot(d,a,i,n,c,power),flag:d.attacks===1&&skill(d.ps[a],'往烈'),tone})))
 }
 function tactic(d:Classic,a:number,n:string,c:number,ts:number[]){
   const p=d.ps[a]
@@ -399,13 +642,28 @@ function tactic(d:Classic,a:number,n:string,c:number,ts:number[]){
   front(d,...jobs)
   if(skill(p,'集智')&&c!==-1)front(d,job('bonus',a,a,'集智'))
 }
+function reckless(d:Classic,a:number){
+  const p=d.ps[a]
+  effect(d,a,'无谋')
+  if(mark(p,'暴怒'))change(p,'暴怒',-1)
+  else{p.hp--;front(d,job('rescue',a,a))}
+}
 function play(d:Classic,a:number,m:Required<Action>){
   const {id,targets:ts,ids}=m,p=d.ps[a],b=ts[0]??a,t=d.ps[b]
   if(id==='end')return
   front(d,job('play',a))
   const ordinary=id.startsWith('card'),c=ordinary?Number(id.slice(4)):ids[0]??-1
   const n=ordinary?card(c):id.startsWith('武圣')?'武圣':id
-  announce(d,a,n,ts,ordinary||['重铸','龙胆','武圣','奇袭','国色','朱雀羽扇'].includes(n)?c:undefined)
+  const ability=n.startsWith('龙魂')?'龙魂':n
+  announce(d,a,ability,ts,ordinary||['重铸','龙胆','武圣','奇袭','国色','朱雀羽扇','龙魂','武神','连环'].includes(ability)?c:undefined)
+  if(!ordinary&&heroes[p.hero].group>=2&&skill(p,ability)&&!['龙胆','武圣'].includes(ability)){
+    playExtension(d,a,m);return
+  }
+  if(n==='龙胆'&&skill(p,'冲阵')){randomHand(d,b,p.hand);effect(d,a,'冲阵',[b])}
+  if(n==='武圣'&&skill(p,'义绝')&&once(d,a,'义绝'))draw(d,a,1)
+  if(n==='制衡'&&skill(p,'远谋')&&p.hand.length&&p.hand.every(v=>ids.includes(v))){
+    effect(d,a,'远谋');d.used.push('远谋')
+  }
   if(n==='重铸'){discard(d,a,ids);draw(d,a,1);return}
   if((n==='顺手牵羊'||n==='兵粮寸断')&&distance(d,a,b)>1)effect(d,a,'奇才',[b])
   if(['制衡','青囊','结姻','离间','反间','酒'].includes(n))d.used.push(n)
@@ -427,19 +685,24 @@ function play(d:Classic,a:number,m:Required<Action>){
   discard(d,a,ordinary?[c]:ids)
   if(slash(n)||['武圣','龙胆','朱雀羽扇','丈八蛇矛'].includes(n)){
     const spear=n==='丈八蛇矛'
-    launch(d,a,ts,n==='朱雀羽扇'?'火杀':slash(n)?n:'杀',spear?-1:c,spear?ids.every(i=>pack[i].red):undefined)
+    launch(d,a,ts,n==='朱雀羽扇'?'火杀':slash(n)?n:'杀',spear?-1:c,spear?slashTone(ids):undefined)
   }
   else if(n==='激将')front(d,{...job('help',a,b,'杀'),order:allies(d,a,'杀'),yes:job('command',a,b),no:job('unanswered',a)})
   else if(n==='酒')d.drunk=true
   else if(n==='桃')heal(d,a)
-  else if(n==='制衡')draw(d,a,ids.length)
+  else if(n==='制衡')draw(d,a,ids.length+Number(d.used.includes('远谋')))
   else if(n==='奇袭')tactic(d,a,'过河拆桥',c,ts)
-  else if(n==='苦肉'){p.hp--;front(d,job('rescue',a,a),job('drawTwo',a))}
+  else if(n==='苦肉'){if(skill(p,'诈降')){draw(d,a,1);effect(d,a,'诈降');d.used.push('诈降')}p.hp--;front(d,job('rescue',a,a),job('drawTwo',a))}
   else if(n==='青囊')heal(d,b,1,a)
   else if(n==='结姻'){heal(d,a);heal(d,b,1,a)}
   else if(n==='反间')front(d,job('guess',a,b))
   else if(n==='离间')tactic(d,ts[1],'决斗',-1,[b])
-  else tactic(d,a,n,c,ts)
+  else{
+    tactic(d,a,n,c,ts)
+    if(skill(p,'筹略')&&once(d,a,'筹略'))draw(d,a,2)
+    if(n==='决斗'&&skill(p,'激昂')){draw(d,a,1);effect(d,a,'激昂')}
+    if(skill(p,'无谋'))reckless(d,a)
+  }
 }
 export function delayed(p:Pick<Player,'delayAs'>,c:number){return p.delayAs?.[c]??(kind(c)==='延时锦囊'?card(c):'乐不思蜀')}
 function nextLightning(d:Classic,b:number,c:number){
@@ -489,8 +752,12 @@ function judge(d:Classic,j:J,c:number){
   publish(d,{by:a,name:n,targets:[a],cid:j.c,judge:{result:c,outcome:outcome[n]??'完成判定'}})
   note(d,hero(d,a)+' · '+n+'判定 '+face(c)+' '+card(c))
   if(n==='洛神'&&!red){if(remove(d.bin,c))d.ps[a].hand.push(c);front(d,job('beauty',a))}
+  if(n==='铁骑'&&!red&&skill(d.ps[a],'骁骑')){draw(d,a,1);effect(d,a,'骁骑')}
   if(n==='铁骑')front(d,red?j.yes!:j.no!)
-  if(n==='八卦阵')front(d,red?j.yes!:j.no!)
+  if(n==='八卦阵'){
+    if(red&&d.rules===3)respondSkill(d,a,b,'闪',[])
+    front(d,red?j.yes!:j.no!)
+  }
   if(n==='刚烈'&&s!=='♥')front(d,job('retaliate',a,b))
   if(n==='兵粮寸断'&&s!=='♣'){d.skipDraw=true;note(d,hero(d,a)+' 跳过摸牌阶段')}
   if(n==='乐不思蜀'&&s!=='♥'){d.skipPlay=true;note(d,hero(d,a)+' 跳过出牌阶段')}
@@ -503,7 +770,20 @@ function judge(d:Classic,j:J,c:number){
 function kill(d:Classic,b:number,a:number){
   const t=d.ps[b]
   if(a>=0&&a!==b)score(d.ps[a]).kills++
+  // 阵亡技可产生新的濒死询问，结算后才判胜负。旧回放保留旧时序。
+  if(d.rules)front(d,job('verdict',b))
+  if(skill(t,'武魂')){
+    const victim=d.ps.map((_,i)=>i).filter(i=>i!==b&&!d.ps[i].dead&&mark(d.ps[i],'梦魇')).sort((i,j)=>mark(d.ps[j],'梦魇')-mark(d.ps[i],'梦魇'))[0]
+    if(victim!=null){announce(d,b,'武魂',[victim]);front(d,hurt(b,victim,'武魂',-1,2))}
+  }
+  if(skill(t,'七星'))weatherEnds(d,b)
   t.dead=true;t.linked=false
+  const collector=d.ps.findIndex(u=>skill(u,'行殇'))
+  if(collector>=0){for(const v of own(t))lose(d,b,v,d.ps[collector].hand);effect(d,collector,'行殇',[b])}
+  if(a>=0&&a!==b){
+    if(skill(d.ps[a],'连破')&&d.resumeAfter==null)d.extraSeat=a
+    if(skill(d.ps[a],'霸业')){heal(d,a);draw(d,a,2);effect(d,a,'霸业')}
+  }
   discard(d,b,all(t));note(d,hero(d,b)+' 阵亡，身份为'+t.role)
   if(!d.nation&&a>=0&&!d.ps[a].dead&&t.role==='反贼'){
     draw(d,a,3);note(d,hero(d,a)+' 击杀反贼，奖励摸三张牌')
@@ -511,18 +791,30 @@ function kill(d:Classic,b:number,a:number){
   if(a>=0&&d.ps[a].role==='主公'&&t.role==='忠臣'){
     discard(d,a,own(d.ps[a]));note(d,'主公误杀忠臣，弃掉全部手牌和装备')
   }
+  if(!d.rules)verdict(d)
+}
+function verdict(d:Classic){
   const alive=order(d)
+  if(d.rules&&alive.some(i=>d.ps[i].hp<=0))return
+  if(!alive.length){d.winner='和局';note(d,'无人存活，和局');return}
   if(d.nation||d.ps.length<=3){
     if(new Set(alive.map(i=>d.ps[i].role)).size===1)d.winner=d.ps[alive[0]].role+(d.nation?'势力':'')
-  }else if(t.role==='主公')d.winner=alive.length===1&&d.ps[alive[0]].role==='内奸'?'内奸':'反贼'
+  }else if(d.ps.some(p=>p.role==='主公'&&p.dead))d.winner=alive.length===1&&d.ps[alive[0]].role==='内奸'?'内奸':'反贼'
   else if(!alive.some(i=>['反贼','内奸'].includes(d.ps[i].role)))d.winner='主公与忠臣'
   if(d.winner)note(d,d.winner+'获胜')
 }
 function damage(d:Classic,j:J){
   const {a,b,n,c}=j,t=d.ps[b],p=d.ps[a],fire=n==='火杀'||n==='火攻',element=fire||n==='雷杀'||n==='闪电'
-  let amount=j.x
-  if(!j.ignore&&has(t,'藤甲')&&fire)amount++
-  if(!j.ignore&&has(t,'白银狮子'))amount=Math.min(1,amount)
+  const armor=j.ignore?'':card(t.gear.find(v=>kind(v)==='防具')??-1)
+  const type=fire?'fire':element?'thunder':'normal'
+  if(mark(t,'大雾')&&type!=='thunder'){effect(d,b,'大雾');return}
+  let amount=publicDamage(j.x,type,armor,t.marks)
+  if(mark(t,'橘')){change(t,'橘',-1);effect(d,b,'怀橘')}
+  if(amount>0&&skill(t,'天香')){
+    const heart=t.hand.find(v=>pack[v].suit==='♥')
+    if(heart!=null&&once(d,b,'天香')){lose(d,b,heart);amount--}
+  }
+  if(!amount){note(d,hero(d,b)+' 免除了伤害');return}
   if(p&&a!==b)score(p).damage+=amount
   t.hp-=amount
   if(p&&a!==b){
@@ -531,8 +823,24 @@ function damage(d:Classic,j:J){
   }
   note(d,hero(d,b)+' 受到 '+amount+' 点'+(fire?'火焰':element?'雷电':'')+'伤害')
   const effects:J[]=[]
-  if(p&&!p.dead&&slash(n)&&(j.redSlash??pack[c]?.red)&&skill(t,'耀武'))effects.push(job('yaowu',a,b))
+  for(const u of [p,t]){
+    if(skill(u,'狂暴'))change(u,'暴怒',amount)
+    if(skill(u,'军略'))change(u,'军略',amount)
+  }
+  if(skill(t,'忍戒'))change(t,'忍',amount)
+  if(skill(t,'雄略')){draw(d,b,1);effect(d,b,'雄略')}
+  if(skill(t,'节命')){draw(d,b,2);effect(d,b,'节命')}
+  if(p&&!p.dead&&a!==b){
+    if(skill(t,'武魂'))change(p,'梦魇',amount)
+    if(skill(p,'狂骨')&&distance(d,a,b)<=1){heal(d,a,amount);effect(d,a,'狂骨')}
+    if(skill(p,'破军')&&slash(n)){randomHand(d,b);effect(d,a,'破军',[b])}
+    if(skill(p,'利驭')&&slash(n)&&a===d.turn&&d.phase==='出牌'&&once(d,a,'利驭'))randomHand(d,b,p.hand)
+    if(skill(p,'夺锐')&&once(d,a,'夺锐'))randomHand(d,b,p.hand)
+    if(skill(p,'征荣')&&once(d,a,'征荣'))draw(d,a,2)
+  }
+  if(p&&!p.dead&&slash(n)&&(j.tone?j.tone==='red':j.redSlash??pack[c]?.red)&&skill(t,'耀武'))effects.push(job('yaowu',a,b))
   if(t.hp<=0)effects.push(job('rescue',a,b,n,c))
+  if(skill(t,'归心'))effects.push(job('returnHearts',b))
   if(skill(t,'奸雄')&&d.bin.includes(c))effects.push(job('claim',b,b,'奸雄',c))
   if(p&&!p.dead&&a!==b){
     if(skill(t,'反馈'))effects.push(job('take',b,a,'反馈'))
@@ -542,7 +850,7 @@ function damage(d:Classic,j:J){
   if(skill(t,'遗计'))for(let k=0;k<amount;k++)effects.push(job('legacy',b))
   if(element&&t.linked){
     t.linked=false
-    if(!j.chain)for(const i of order(d))if(i!==b&&d.ps[i].linked)effects.push({...hurt(a,i,n,c,amount),chain:true,redSlash:j.redSlash})
+    if(!j.chain)for(const i of order(d))if(i!==b&&d.ps[i].linked)effects.push({...hurt(a,i,n,c,amount),chain:true,redSlash:j.redSlash,tone:j.tone})
   }
   front(d,...effects)
 }
@@ -551,26 +859,37 @@ function execute(d:Classic,j:J,m?:Required<Action>){
   const request=(i:number,text:string,opts:Choice[])=>ask(d,j,i,text,opts)
   const opt=(i:number,text:string,label:string)=>request(i,text,[yes(label),pass()])
   if(k==='next'){
-    d.turn=order(d,(a+1)%d.ps.length)[0]
+    const extra=d.extraSeat!=null&&!d.ps[d.extraSeat].dead
+    if(extra){
+      d.resumeAfter=a;d.turn=d.extraSeat!;announce(d,d.turn,'连破')
+    }else{
+      d.turn=order(d,((d.resumeAfter??a)+1)%d.ps.length)[0]
+      delete d.resumeAfter
+    }
+    delete d.extraSeat
     d.turnCount=(d.turnCount??d.round)+1
-    if(d.turn===(d.nation?order(d,0)[0]:d.ps.findIndex(u=>u.role===roles(d.ps.length)[0])))d.round++
+    if(!extra&&d.turn===(d.nation?order(d,0)[0]:d.ps.findIndex(u=>u.role===roles(d.ps.length)[0])))d.round++
     if(d.turnCount>240){d.winner='和局';note(d,'达到 240 回合上限，和局');return}
     resetTurn(d);return
   }
   if(['nothing','harvestEnd'].includes(k)){if(k==='harvestEnd'){d.bin.push(...d.pool.splice(0));delete d.harvest};return}
+  if(k==='verdict'){verdict(d);return}
   if(k==='hurt'){if(!t.dead)damage(d,j);return}
   if(k==='rescue'){
     if(t.dead||t.hp>0)return
+    if(skill(t,'涅槃')&&!mark(t,'涅槃')){
+      change(t,'涅槃',1);t.hp=Math.min(3,t.max);draw(d,b,3);t.linked=false;announce(d,b,'涅槃');return
+    }
     const seats=j.order??order(d)
     for(const i of seats){
       const u=d.ps[i]
-      const savers=own(u).filter(v=>card(v)==='桃'||(card(v)==='酒'&&b===i)||skill(u,'急救')&&d.turn!==i&&pack[v].red)
+      const savers=own(u).filter(v=>card(v)==='桃'||(card(v)==='酒'&&b===i)||skill(u,'龙魂')&&u.hand.includes(v)&&pack[v].suit==='♥'||skill(u,'涯角')&&card(v)==='酒'||skill(u,'急救')&&d.turn!==i&&pack[v].red)
       if(!savers.length||u.dead)continue
       if(!m)return request(i,hero(d,b)+' 濒死，仍需 '+(1-t.hp)+' 点回复',[action('save',i===b?'自救':'救援',savers,1),pass()])
       const save=id==='save'
       if(save){
         const v=ids[0]
-        lose(d,i,v);announce(d,i,card(v)==='酒'?'酒':card(v)==='桃'?'桃':'急救',[b],v)
+        lose(d,i,v);announce(d,i,card(v)==='酒'?(i===b?'酒':'涯角'):card(v)==='桃'?'桃':skill(u,'龙魂')?'龙魂':'急救',[b],v)
         const extra=skill(t,'救援')&&i!==b&&heroes[u.hero].team==='吴'
         if(extra)effect(d,b,'救援')
         heal(d,b,extra?2:1,i)
@@ -586,13 +905,15 @@ function execute(d:Classic,j:J,m?:Required<Action>){
     const seats=j.order??order(d)
     for(const i of seats){
       if(d.skipCounters?.[i]===d.round)continue
-      const counters=d.ps[i].hand.filter(v=>card(v)==='无懈可击')
+      const counters=d.ps[i].hand.filter(v=>card(v)==='无懈可击'||skill(d.ps[i],'龙魂')&&pack[v].suit==='♠')
       if(!counters.length||d.ps[i].dead)continue
       if(!m)return request(i,hero(d,a)+' 的「'+n+'」对 '+hero(d,b)+(j.flag?' 已被抵消，再出可恢复效果':' 将生效，是否抵消？'),[action('counter','无懈可击',counters,1),action('pass','本次跳过'),skipRound()])
       if(id==='skipRound')(d.skipCounters??={})[i]=d.round
       if(id==='counter'){
+        if(card(ids[0])!=='无懈可击')effect(d,i,'龙魂')
         lose(d,i,ids[0]);announce(d,i,'无懈可击',[b],ids[0])
         front(d,{...j,order:order(d,(i+1)%d.ps.length),flag:!j.flag})
+        if(skill(d.ps[i],'无谋'))reckless(d,i)
         if(skill(d.ps[i],'集智'))front(d,job('bonus',i,i,'集智'))
       }else front(d,{...j,order:seats.slice(seats.indexOf(i)+1)})
       return
@@ -601,6 +922,26 @@ function execute(d:Classic,j:J,m?:Required<Action>){
   }
   if(!p||p.dead){if(k==='give')d.bin.push(c);return}
   switch(k){
+    case 'inspect':{
+      if(t.dead||!t.hand.length)return
+      const hearts=t.hand.filter(v=>pack[v].suit==='♥')
+      if(!m)return request(a,'攻心 · '+hero(d,b)+(hearts.length?' 的手牌，可弃一张红桃':' 没有红桃手牌'),[...hearts.map(v=>action('heart'+v,face(v)+card(v))),action('pass','收起')])
+      if(id!=='pass'){const v=Number(id!.slice(5));lose(d,b,v);announce(d,a,'攻心',[b],v)}
+      return
+    }
+    case 'returnHearts':
+      if(!m)return opt(a,'归心 · 获得每名对手一张随机手牌，然后翻面','发动归心')
+      if(ok){for(const i of order(d,a).slice(1))randomHand(d,i,p.hand);p.flipped=!p.flipped;announce(d,a,'归心')}
+      return
+    case 'music':
+      if(!m)return request(a,'琴音 · 所有角色回复或失去一点体力',[action('up','全体回复'),action('down','全体失去体力'),pass()])
+      if(id!=='pass'){
+        announce(d,a,'琴音')
+        const seats=order(d,a)
+        if(id==='up')for(const i of seats)heal(d,i,1,a)
+        else{for(const i of seats)d.ps[i].hp--;front(d,...seats.map(i=>job('rescue',-1,i)),...(d.rules?[job('verdict',a)]:[]))}
+      }
+      return
     case 'wangzun':
       if(!m)return opt(a,'妄尊 · 摸一张牌，主公本回合手牌上限减一','发动妄尊')
       if(ok){
@@ -650,11 +991,22 @@ function execute(d:Classic,j:J,m?:Required<Action>){
     }
     case 'result':{
       let v=j.extra!
-      const i=order(d).find(i=>skill(d.ps[i],'鬼才')&&d.ps[i].hand.length)
+      const queue=j.order??order(d)
+      const i=queue.find(i=>skill(d.ps[i],'鬼才')&&d.ps[i].hand.length)
       if(i!==undefined){
         if(!m)return request(i,hero(d,a)+' 的'+n+'判定为 '+face(v)+card(v)+'，可更换',[action('change','鬼才',d.ps[i].hand,1),pass()])
         if(id==='change'){
-          d.bin.push(v);v=ids[0];lose(d,i,v,[]);announce(d,i,'鬼才',[a],v)
+          if(skill(d.ps[i],'筹谋')){d.ps[i].hand.push(v);effect(d,i,'筹谋')}
+          else d.bin.push(v)
+          v=ids[0];lose(d,i,v,[]);announce(d,i,'鬼才',[a],v)
+        }
+        // Remaining seats may respond to the replacement card, never twice to one judgement.
+        if(since2(d)){
+          const rest=queue.slice(queue.indexOf(i)+1)
+          if(rest.some(k=>skill(d.ps[k],'鬼才')&&d.ps[k].hand.length)){
+            front(d,{...j,extra:v,order:rest})
+            return
+          }
         }
       }
       d.bin.push(v);judge(d,j,v);return
@@ -662,6 +1014,18 @@ function execute(d:Classic,j:J,m?:Required<Action>){
     case 'draw':{
       if(d.skipDraw)return
       d.phase='摸牌'
+      if(skill(p,'涉猎')){
+        const seen=new Set<string>()
+        announce(d,a,'涉猎')
+        for(const v of top(d,5)){
+          const suit=pack[v].suit
+          if(seen.has(suit))d.bin.push(v)
+          else{seen.add(suit);p.hand.push(v)}
+          effect(d,a,'涉猎',[],v)
+          note(d,face(v)+card(v)+(p.hand.includes(v)?' · 获得':' · 弃置'))
+        }
+        return
+      }
       const opts:Choice[]=[],targets=order(d).filter(i=>i!==a&&d.ps[i].hand.length)
       if(skill(p,'突袭')&&targets.length)opts.push(action('突袭','突袭',[],0,0,targets,1,2))
       if(skill(p,'英姿'))opts.push(action('英姿','英姿'))
@@ -686,11 +1050,16 @@ function execute(d:Classic,j:J,m?:Required<Action>){
       if(skill(p,'克己')&&!d.attacks&&!d.used.includes('打出杀'))opts.unshift(action('skip','克己'))
       if(!m)return request(a,'手牌上限为 '+limit+'，请弃置 '+cnt+' 张',opts)
       if(id==='skip')announce(d,a,'克己')
-      else discard(d,a,ids)
+      else{
+        discard(d,a,ids)
+        if(skill(p,'忍戒'))change(p,'忍',ids.length)
+        if(ids.length>=2&&skill(p,'琴音'))front(d,job('music',a))
+      }
       return
     }
     case 'end':
       d.phase='结束'
+      if(heroes[p.hero].group)finishExpansion(d,a)
       if(skill(p,'聚众')&&p.hand.length<2)front(d,job('bonus',a,a,'聚众'))
       if(skill(p,'闭月'))front(d,job('bonus',a,a,'闭月'))
       return
@@ -763,7 +1132,7 @@ function execute(d:Classic,j:J,m?:Required<Action>){
       if(!t.dead)front(d,req(b,a,'杀',{...j,a:b,b:a},hurt(a,b,'决斗',c,1+Number(d.naked&&a===d.turn)),skill(p,'无双')?2:1))
       return
     case 'unanswered':d.used.push('激将');return
-    case 'command':launch(d,a,[b],slash(card(c))?card(c):'杀',c,j.redSlash);return
+    case 'command':launch(d,a,[b],j.n||(slash(card(c))?card(c):'杀'),c,j.tone??(j.redSlash?'red':undefined));return
     case 'fierce':
       if(t.dead)return
       if(!m)return opt(a,'刚烈 · 判定不为红桃时令伤害来源二选一','发动刚烈')
@@ -785,6 +1154,20 @@ function execute(d:Classic,j:J,m?:Required<Action>){
     default:combat(d,j,m)
   }
 }
+function responseSlash(p:Player,c:number){
+  return slash(card(c))?card(c):skill(p,'龙魂')&&pack[c]?.suit==='♦'?'火杀':'杀'
+}
+function respondSkill(d:Classic,a:number,b:number,n:string,ids:number[]){
+  const p=d.ps[a]
+  if(ids.length===1&&!(n==='杀'?slash(card(ids[0])):n===card(ids[0]))){
+    const ability=skill(p,'龙魂')?'龙魂':skill(p,'武神')?'武神':skill(p,'龙胆')?'龙胆':n==='闪'?'倾国':'武圣'
+    effect(d,a,ability)
+    if(d.rules===3&&ability==='武圣'&&skill(p,'义绝')&&once(d,a,'义绝'))draw(d,a,1)
+    if(ability==='龙胆'&&skill(p,'冲阵')&&b!==a&&d.ps[b]){randomHand(d,b,p.hand);effect(d,a,'冲阵',[b])}
+  }
+  if(skill(p,'涯角')&&d.turn!==a){draw(d,a,1);effect(d,a,'涯角')}
+  if(n==='闪'&&skill(p,'雷击')&&b!==a&&d.ps[b]){effect(d,a,'雷击',[b]);front(d,hurt(a,b,'雷杀'))}
+}
 function combat(d:Classic,j:J,m?:Required<Action>){
   const {a,b,n,k,c,x,weapon:w}=j,p=d.ps[a],t=d.ps[b],id=m?.id,ids=m?.ids??[],ts=m?.targets??[]
   const request=(i:number,text:string,opts:Choice[])=>ask(d,j,i,text,opts)
@@ -805,11 +1188,11 @@ function combat(d:Classic,j:J,m?:Required<Action>){
       if(id==='armor')front(d,{...job('judge',a,b,'八卦阵'),yes:success,no:retry})
       else front(d,{...job('help',a,b,n),order:list,yes:success,no:retry})
     }else{
-      if(ids.length===1&&!(n==='杀'?slash(card(ids[0])):n===card(ids[0])))effect(d,a,n==='闪'?(skill(p,'倾国')&&!pack[ids[0]].red?'倾国':'龙胆'):skill(p,'龙胆')&&card(ids[0])==='闪'?'龙胆':'武圣')
+      respondSkill(d,a,b,n,ids)
       discard(d,a,ids);announce(d,a,'打出'+n,[],ids.length===1?ids[0]:undefined)
       if(n==='杀'&&d.turn===a&&d.phase==='出牌')d.used.push('打出杀')
-      if(success.k==='shot'&&ids.length===1){success.c=ids[0];success.n=slash(card(ids[0]))?card(ids[0]):'杀'}
-      if(success.k==='shot'&&ids.length===2)success.redSlash=ids.every(i=>pack[i].red)
+      if(success.k==='shot'&&ids.length===1){success.c=ids[0];success.n=responseSlash(p,ids[0])}
+      if(success.k==='shot'&&ids.length===2)success.tone=slashTone(ids)
       front(d,success)
     }
     return
@@ -821,12 +1204,14 @@ function combat(d:Classic,j:J,m?:Required<Action>){
       if(!m)return request(i,'主公'+hero(d,a)+' 请求你代出'+n,[...opts,pass()])
       if(id==='pass')front(d,{...j,order:j.order!.slice(j.order!.indexOf(i)+1)})
       else{
+        respondSkill(d,i,a,n,ids)
         discard(d,i,ids);announce(d,i,'代出'+n,[a],ids.length===1?ids[0]:undefined)
         if(['command','shot'].includes(j.yes!.k)){
           const v=ids.length===1?ids[0]:-1
           j.yes!.c=v
-          if(ids.length===2)j.yes!.redSlash=ids.every(i=>pack[i].red)
-          if(j.yes!.k==='shot')j.yes!.n=slash(card(v))?card(v):'杀'
+          if(ids.length===2)j.yes!.tone=slashTone(ids)
+          if(d.rules)j.yes!.n=responseSlash(d.ps[i],v)
+          else if(j.yes!.k==='shot')j.yes!.n=slash(card(v))?card(v):'杀'
         }
         front(d,j.yes!)
       }
@@ -854,7 +1239,7 @@ function combat(d:Classic,j:J,m?:Required<Action>){
           discard(d,b,ids);announce(d,b,'流离',ts);front(d,{...j,b:ts[0],avoid:[...(j.avoid??[]),b]});return
         }
       }
-      if(!j.ignore&&(has(t,'藤甲')&&n==='杀'||has(t,'仁王盾')&&pack[c]&&!pack[c].red)){
+      if(!j.ignore&&(has(t,'藤甲')&&n==='杀'||has(t,'仁王盾')&&(j.tone?since2(d)&&j.tone==='black':pack[c]&&!pack[c].red))){
         effect(d,b,has(t,'藤甲')?'藤甲':'仁王盾');note(d,hero(d,b)+' 的防具抵挡了'+n);return
       }
       front(d,{...j,k:'ride'})
@@ -868,7 +1253,9 @@ function combat(d:Classic,j:J,m?:Required<Action>){
       return
     case 'ride':{
       const hit={...j,k:'hit'},miss={...j,k:'dodged'}
-      const defend={...req(b,a,'闪',miss,hit,skill(p,'无双')?2:1),ignore:j.ignore}
+      if(skill(p,'烈弓')&&t.hp>=p.hp){effect(d,a,'烈弓',[b]);front(d,hit);return}
+      if(j.flag){effect(d,a,'往烈',[b]);front(d,hit);return}
+      const defend={...req(b,a,'闪',miss,hit,skill(p,'无双')||a===d.turn&&d.used.includes('无前')?2:1),ignore:j.ignore}
       if(skill(p,'铁骑')){
         if(!m)return request(a,'铁骑 · 红色判定使此杀无法闪避',[yes('发动铁骑'),pass()])
         if(id==='yes'){front(d,{...job('judge',a,b,'铁骑'),yes:hit,no:defend});return}
@@ -885,8 +1272,9 @@ function combat(d:Classic,j:J,m?:Required<Action>){
         const opts=possible(d,a,'杀')
         if(!m&&opts.length)return request(a,'青龙偃月刀 · 可再出杀追击',[...opts,pass()])
         if(ids.length){
+          respondSkill(d,a,b,'杀',ids)
           discard(d,a,ids);announce(d,a,'追击',[b],ids[0])
-          front(d,shot(d,a,b,slash(card(ids[0]))?card(ids[0]):'杀',ids[0],1+Number(d.naked&&d.turn===a)))
+          front(d,shot(d,a,b,responseSlash(p,ids[0]),ids[0],1+Number(d.naked&&d.turn===a)))
         }
       }
       return

@@ -1,6 +1,7 @@
 // Run only against an isolated test instance. Each player has a separate cookie jar.
 import {io} from 'socket.io-client'
 import assert from 'node:assert/strict'
+import {presets,poolIds} from '../shared/pool.ts'
 import {autoClassic} from '../shared/classic.ts'
 import {setTimeout as wait} from 'node:timers/promises'
 const local=process.env.QA_GAME_URL
@@ -10,8 +11,8 @@ const apiHeaders={'x-sgs-client':'1'}
 const adminHeaders={'x-sgs-admin':'1'}
 const admin=async()=>await (await fetch(local+'/manage/status',{headers:adminHeaders})).json()
 if(local!==address){
- for(const path of ['/manage','/manage/status','/manage/backup']){
-   const r=await fetch(address+path,{headers:adminHeaders,method:path.endsWith('backup')?'POST':'GET'})
+ for(const path of ['/manage','/manage/status','/manage/backup','/manage/bans','/manage/close']){
+   const r=await fetch(address+path,{headers:{...adminHeaders,origin:address},method:['/manage','/manage/status'].includes(path)?'GET':'POST'})
    assert.equal(r.status,404)
  }
 }
@@ -48,7 +49,8 @@ async function until(check){
 let serial=0
 async function match(n){
  const seats=await Promise.all(Array.from({length:n},(_,i)=>connect('',i)))
- const created=await seats[0].send({op:'create',size:n,name:'同名'})
+ const roster=n===8?presets.标准场:process.env.QA_POOL==='1'?(n===12?presets.全神场:n===5?presets['纯 SP']:presets.混合场):undefined
+ const created=await seats[0].send({op:'create',size:n,name:'同名',roster,allowHeroPick:n!==8})
  assert.equal(created.ok,true,created.error)
  const code=created.code
  for(const c of seats.slice(1))assert.ok((await c.send({op:'join',code,name:'同名'})).ok)
@@ -71,7 +73,33 @@ async function match(n){
  for(let i=1;i<n;i++)await act(i,'ready')
  await until(()=>seats[0].s.people.slice(1).every(u=>u.ready))
  await act(0,'start')
- if(n>=4){
+ if(n===8){
+   assert.ok(seats.every(c=>c.s.phase==='classic'&&!c.s.selection&&!c.s.draft&&c.s.allowHeroPick===false))
+   assert.equal(new Set(seats[0].s.classic.ps.map(p=>p.hero)).size,n)
+   assert.deepEqual(seats.map((c,i)=>c.s.classic.ps[i].role).sort(),['主公','忠臣','忠臣','反贼','反贼','反贼','反贼','内奸'].sort())
+   const observer=await connect('',1)
+   let board
+   observer.socket.on('observe',v=>board=v)
+   assert.ok((await observer.send({op:'watch',code})).ok)
+   await until(()=>board?.phase==='classic')
+   assert.deepEqual(board.seats.map(p=>p.role).filter(Boolean),['主公'])
+   assert.ok(board.seats.every(p=>!('hand' in p)&&!('opts' in p)))
+   const prior=seats.map(c=>c.s),actor=prior[0].classic.actor
+   for(const c of seats)c.socket.close()
+   await until(()=>board?.paused)
+   await wait(11000)
+   for(const i of [actor,...seats.map((_,i)=>i).filter(i=>i!==actor)]){
+     const back=await connect(seats[i].cookie,i)
+     assert.ok((await back.send({op:'recover',code})).ok)
+     assert.deepEqual(back.s.classic.hand,prior[i].classic.hand)
+     assert.equal(back.s.key,prior[i].key)
+     assert.ok(back.s.pausedMs>=10000)
+     seats[i]=back
+   }
+   await until(()=>!board.paused&&seats.every(c=>c.s.people.every(p=>p.online)))
+   observer.socket.close()
+   console.log('标准八人全员随机、观战、离线超过托管期再回座通过')
+ }else if(n>=4){
    const {lord}=seats[0].s.selection
    const roles=seats.map(c=>c.s.selection.role)
    assert.equal(seats[lord].s.draft.length,5)
@@ -81,7 +109,8 @@ async function match(n){
    for(let i=0;i<n;i++)if(i!==lord){
      const {draft,selection}=seats[i].s
      assert.equal(selection.lordHero,hero)
-     assert.equal(new Set(draft).size,3)
+     const free=roster?poolIds(roster).length-selection.locked.length:27-selection.locked.length
+     assert.equal(new Set(draft).size,Math.min(3,free))
      assert.ok(!draft.includes(hero))
      await act(i,'choose',draft[0])
    }
@@ -94,6 +123,10 @@ async function match(n){
  assert.ok((await recovered.send({op:'recover',code})).ok)
  seats[1]=recovered
  assert.equal((await recovered.profile()).id,profiles[1].id)
+ if(roster)for(const c of seats){
+   assert.deepEqual(c.s.roster,roster)
+   assert.ok(c.s.classic.ps.every(u=>poolIds(roster).includes(u.hero)))
+ }
  let turns=0,last
  while(seats[0].s.phase!=='end'){
    assert.ok(++turns<6000)
@@ -110,6 +143,9 @@ async function match(n){
  assert.equal((await readReport(stranger.cookie)).status,404)
  const archive=await (await readReport(seats[0].cookie)).json()
  assert.equal(archive.rows.length,n)
+ assert.equal(archive.frames.at(-1)[0],archive.lines.length)
+ assert.ok(archive.frames.every(f=>f.length===n+3&&f.every(Number.isInteger)))
+ assert.ok(finished.every(p=>p.roles.length===1&&p.roles[0].games===1))
  for(const client of seats)assert.deepEqual(archive.lines,client.s.classic.log)
  assert.ok(archive.rows.some(r=>r.damage>0))
  assert.ok(finished.every(p=>p.ranking.some(u=>u.mine)&&p.heroes.length===1))
@@ -130,10 +166,12 @@ async function match(n){
  console.log(n+' 人完赛 · '+turns+' 步，回座、手牌隔离、改名与战绩一致')
 }
 try{
- for(const n of [2,5,12])await match(n)
+ for(const n of [2,5,8,12])await match(n)
  const end=await admin()
- assert.equal(end.counts.completed-initial.counts.completed,3)
- assert.equal(end.counts.users-initial.counts.users,19)
+ assert.equal(end.counts.completed-initial.counts.completed,4)
+ assert.equal(end.counts.users-initial.counts.users,27)
  assert.equal(end.rooms.length,initial.rooms.length)
+ assert.ok(end.duration.seconds>=0)
+ assert.ok(end.strength.reduce((n,r)=>n+r.tracked,0)>=27)
  console.log('管理页统计、权限和房间释放通过')
 }finally{players.forEach(p=>p.socket.close())}

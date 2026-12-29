@@ -1,15 +1,18 @@
 import {chromium} from 'playwright-core'
-import {room,command} from '../shared/room.ts'
-import {pack,card,classicMove} from '../shared/classic.ts'
+import {room,guest} from '../shared/room.ts'
+import {pack,newClassic,classicMove} from '../shared/classic.ts'
 import assert from 'node:assert/strict'
 const home=process.env.GAME_URL||'http://127.0.0.1:4173/'
 const b=await chromium.launch({channel:'chrome',args:['--no-proxy-server']})
 const c=n=>pack.findIndex(p=>p.name===n)
-const r=room('',8,'江上客','classic',11)
-command(r,0,{type:'start',key:r.key,id:'first'})
-const d=r.classic
+// Fix the lineup before opening triggers. A random 袁术 could leave 妄尊 active
+// and require a discard before the delayed trick even after replacing his hero.
+const lineup=[11,15,4,12,2,3,6,21]
+const r=room('',lineup.length,'江上客','classic',lineup[0])
+r.phase='classic'
+while(r.people.length<r.size)r.people.push(guest('军师 '+(r.people.length+1),true))
+const d=r.classic=newClassic(r.size,r.practiceHero,false,145,false,lineup)
 d.ps.forEach((u,i)=>{
-  u.hero=[11,15,4,12,2,3,6,21][i]
   u.hand=i?[c('杀'),c('酒'),c('闪')]:[c('杀'),c('闪'),c('桃'),c('借刀杀人'),c('无懈可击')]
   u.hp=u.max=i?4:5
 })

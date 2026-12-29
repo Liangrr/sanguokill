@@ -25,7 +25,7 @@ export function useTable(p:{v:ClassicView,s:Snap},targets:{value:number[]},clock
   })
   const started=ref(Date.now())
   const elapsed=computed(()=>{
-    const n=Math.max(0,Math.floor((clock.value+delta.value-(p.v.started??started.value))/1000))
+    const n=Math.max(0,Math.floor((clock.value+delta.value-(p.s.pausedMs??0)-(p.v.started??started.value))/1000))
     return [Math.floor(n/60),n%60].map(x=>String(x).padStart(2,'0')).join(':')
   })
   const counts=computed(()=>{
